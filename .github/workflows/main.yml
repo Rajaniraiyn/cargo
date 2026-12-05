@@ -250,6 +250,11 @@ jobs:
       run: 'cargo test -p cargo --test testsuite -- fix::'
       env:
         __CARGO_TEST_FORCE_ARGFILE: 1
+    # Fork: freshness must behave exactly like upstream in stock mode.
+    - name: Freshness tests in stock mode
+      run: 'cargo test -p cargo --test testsuite -- freshness rebuild build_script:: cargo_report_rebuilds'
+      env:
+        __CARGO_FORK_TEST_MODE: stock
     - run: cargo test --workspace --exclude cargo --exclude benchsuite --exclude resolver-tests
     - run: cargo test -p build-rs -F unstable
       if: startsWith(matrix.rust, 'nightly')
