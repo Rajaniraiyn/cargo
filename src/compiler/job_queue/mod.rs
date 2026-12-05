@@ -1063,8 +1063,14 @@ impl<'gctx> DrainState<'gctx> {
         let lock_manager = build_runner.lock_manager.clone();
         let warning_handling = build_runner.bcx.gctx.warning_handling().unwrap_or_default();
 
+        // Jobs lend their token while blocked on another process only under
+        // the pool or an inherited jobserver, where a held token or slot keeps
+        // other work from running.
+        let lend_jobserver = (self.pool.is_some()
+            || build_runner.bcx.gctx.jobserver_from_env().is_some())
+        .then(|| build_runner.jobserver.clone());
         let doit = move |diag_dedupe| {
-            let state = JobState::new(
+            let mut state = JobState::new(
                 id,
                 messages,
                 diag_dedupe,
@@ -1072,6 +1078,7 @@ impl<'gctx> DrainState<'gctx> {
                 lock_manager,
                 warning_handling,
             );
+            state.jobserver = lend_jobserver;
             state.run_to_finish(job);
         };
 

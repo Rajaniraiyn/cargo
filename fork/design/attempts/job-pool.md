@@ -248,3 +248,33 @@ Status: superseded by work-conserving growth
   use for theirs: CPUs idled. `concurrent` 20.5 s vs 17.9 s on Linux.
 - **Now:** free slots can always be taken; the fair share only decides what a
   process hands back between jobs while others wait.
+
+## Contract with the `locking` deviation (dev/locking, PR #2)
+
+`locking`'s deadlock-freedom argument assumes a process holding a build
+unit's *exclusive* lock never waits. Its unit-lock waits run in job threads
+(`JobState::blocking` / `Message::Blocking`). The job pool respects that:
+
+- **Token before exclusive lock.** A job only starts once the job queue holds
+  a token for it (the implicit one or one fed from a slot), so a job already
+  has its token when it takes a unit's exclusive lock. Nothing in the pool
+  takes a token from a running job: shrinking (idle reclaim, fair share,
+  memory pressure) only takes *free* tokens from the pipe or from the job
+  queue between jobs.
+- **No waiting for a slot inside a job.** Extra tokens a running job may ask
+  for (rustc's LLVM threads, `make -jN` in a build script) are optional: both
+  keep running on the token they have. The feeder thread and its waiter
+  threads hold no unit locks.
+- **Release while blocked.** `JobState::while_blocked(|| wait())` lends the
+  job's token back to cargo's jobserver for the duration of a blocking wait
+  on another process. Under the pool the unused token then gives its slot
+  back after 5–50 ms (5 ms when others wait), so a blocked job holds no
+  slot. It re-takes a token (which can wait for a slot) before returning, so
+  it must be called only while holding nothing or a shared lock, never the
+  exclusive one: wait, re-take the token, then try for the exclusive lock.
+  `locking`'s wait loop in `unit_locks.rs` (the `lock.shared()` wait and the
+  backoff sleep, both outside the exclusive lock) is where it belongs; the
+  call is left for when the branches are merged.
+- `JobState::lock_exclusive` (the upstream `-Zfine-grain-locking` path) is
+  not wrapped: it blocks to *take* an exclusive lock, so re-taking the token
+  afterwards would be a wait while holding it.
