@@ -1,0 +1,10 @@
+# Toolchain for developing this Cargo fork. Matches upstream CI (stable),
+# with rustfmt/clippy for `cargo fmt`/`cargo clippy`.
+[tools]
+rust = { version = "stable", components = "rustfmt,clippy" }
+
+# Use the toolchain's own cargo here, not any globally wrapped cargo (such as
+# another Cargo fork), so tests and benchmarks run against stock Cargo.
+[wrappers]
+# Keep the toolchain here in step with [tools] above.
+cargo = { command = "rustup", args = ["run", "stable", "cargo"] }
