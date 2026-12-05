@@ -544,7 +544,13 @@ pub fn prepare_target(
     // But the executable is corrupt and needs to be rebuilt. Clearing the
     // fingerprint at step 3 ensures that Cargo never mistakes a partially
     // written output as up-to-date.
-    if loc.exists() {
+    //
+    // Fork `locking`: other processes may be using the unit (we only hold it
+    // shared while planning), so the job truncates the file once it holds the
+    // unit exclusively (see `compiler::compile`).
+    let truncated_by_job =
+        build_runner.unit_locks.is_some() && crate::compiler::unit_locks::is_single_flight(unit);
+    if loc.exists() && !truncated_by_job {
         // Truncate instead of delete so that compare_old_fingerprint will
         // still log the reason for the fingerprint failure instead of just
         // reporting "failed to read fingerprint" during the next build if

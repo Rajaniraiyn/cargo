@@ -286,10 +286,12 @@ fn single_flight() {
 
 /// Two commands whose environments differ in a way a build script tracks
 /// (`rerun-if-env-changed`), so neither can use the other's output, and each
-/// already holds a unit the other must rebuild. Neither may hang: if they
-/// end up waiting for each other, the younger one gives up.
+/// already holds a unit the other must rebuild. Neither may hang or fail: if
+/// they end up waiting for each other, the younger one lets go of everything
+/// and restarts with the whole build directory locked, as stock Cargo would
+/// have run it.
 #[cargo_test]
-fn crossed_rebuilds_do_not_hang() {
+fn crossed_rebuilds_both_succeed() {
     let script = r#"
         fn main() {
             println!("cargo::rerun-if-env-changed=FOO");
@@ -327,29 +329,69 @@ fn crossed_rebuilds_do_not_hang() {
         .file("y/build.rs", script)
         .build();
 
+    let mut total_restarts = 0;
     for _ in 0..3 {
         // `x` is built for FOO=1, `y` for FOO=2.
         p.cargo("check -p x").env("FOO", "1").run();
         p.cargo("check -p y").env("FOO", "2").run();
-        let grace = [("__CARGO_FORK_LOCK_GRACE_MS", "2000")];
-        let a = spawn(&p, "check", &[("FOO", "1"), grace[0]]);
-        let b = spawn(&p, "check", &[("FOO", "2"), grace[0]]);
+        // Both plan (each keeps the unit it finds fresh) before either
+        // builds, so each needs a unit the other holds.
+        let env = [
+            ("__CARGO_FORK_LOCK_GRACE_MS", "1000"),
+            ("__CARGO_TEST_FORK_LOCK_PAUSE_MS", "3000"),
+        ];
+        let a = spawn(&p, "check", &[("FOO", "1"), env[0], env[1]]);
+        let b = spawn(&p, "check", &[("FOO", "2"), env[0], env[1]]);
         let a = wait_or_kill(a, Duration::from_secs(120), "cargo check (a)");
         let b = wait_or_kill(b, Duration::from_secs(120), "cargo check (b)");
-        assert!(
-            a.status.success() || b.status.success(),
-            "one of them must succeed\na:\n{}\nb:\n{}",
-            stderr(&a),
-            stderr(&b)
-        );
-        for out in [&a, &b] {
-            if !out.status.success() {
-                assert!(
-                    stderr(out).contains("to avoid a deadlock"),
-                    "unexpected failure:\n{}",
-                    stderr(out)
-                );
-            }
+        for (name, out) in [("a", &a), ("b", &b)] {
+            assert!(
+                out.status.success(),
+                "cargo check ({name}) failed\na:\n{}\nb:\n{}",
+                stderr(&a),
+                stderr(&b)
+            );
         }
+        let restarts = [&a, &b]
+            .iter()
+            .filter(|out| stderr(out).contains("Restarting"))
+            .count();
+        assert!(restarts <= 1, "a:\n{}\nb:\n{}", stderr(&a), stderr(&b));
+        total_restarts += restarts;
     }
+    assert!(total_restarts > 0, "the rebuilds never crossed");
+}
+
+/// A command that plans to rebuild a unit must not touch it while it only
+/// holds it shared: stock Cargo truncates a dirty unit's fingerprint while
+/// planning, which made a concurrent command that found the unit fresh see
+/// it as dirty and rebuild it too.
+#[cargo_test]
+fn planning_leaves_units_in_use_alone() {
+    let p = project()
+        .file("Cargo.toml", &basic_manifest_with_build("x"))
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo::rerun-if-env-changed=FOO"); }"#,
+        )
+        .build();
+    p.cargo("check").env("FOO", "1").run();
+
+    // Both plan before either builds: `b` finds `x` dirty, `a` finds it fresh.
+    let pause = ("__CARGO_TEST_FORK_LOCK_PAUSE_MS", "3000");
+    // `b` plans first.
+    let b = spawn(&p, "check -v", &[("FOO", "2"), pause]);
+    std::thread::sleep(Duration::from_millis(1000));
+    let a = spawn(&p, "check -v", &[("FOO", "1"), pause]);
+    let a = wait_or_kill(a, Duration::from_secs(120), "cargo check (a)");
+    let b = wait_or_kill(b, Duration::from_secs(120), "cargo check (b)");
+    let (ea, eb) = (stderr(&a), stderr(&b));
+    assert!(
+        a.status.success() && b.status.success(),
+        "a:\n{ea}\nb:\n{eb}"
+    );
+    assert!(ea.contains("Fresh x"), "a:\n{ea}\nb:\n{eb}");
+    assert_eq!(rustc_runs(&ea, "x"), 0, "a:\n{ea}\nb:\n{eb}");
+    assert_eq!(rustc_runs(&eb, "x"), 1, "a:\n{ea}\nb:\n{eb}");
 }

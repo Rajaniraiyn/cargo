@@ -63,8 +63,10 @@ Status: adopted
      `rerun-if` part from the new output, as Cargo does after running a
      script). Otherwise it polls ("upgrade wait").
   5. Upgrade waiters register in `.cargo-lock-waiters/`; only the oldest live
-     waiter waits indefinitely, others give up with an error after 30 s. That
-     is what breaks the cycles that the retry loop above livelocks on.
+     waiter waits indefinitely, others give up after 10 s. That is what
+     breaks the cycles that the retry loop above livelocks on. A process that
+     gave up stops starting jobs, releases everything and compiles again with
+     stock's exclusive whole-directory lock (see "Crossed rebuilds" below).
   6. Filesystems where a second handle can lock exclusively while we hold the
      lock shared (NFS emulation, unsupported locks) fall back to stock's
      whole-directory lock; NFS is detected first, as in stock.
@@ -108,10 +110,10 @@ Status: adopted
     inflation the research notes measured for 4 worktrees). No work is
     duplicated. The `job-pool` deviation is what should take this back.
 - **Limits:**
-  - Two processes that each use a unit the other has to rebuild still
-    can't both finish without one of them letting go; the younger one fails
-    after the grace period with an error that says so (stock Cargo would
-    have run them one after the other). Needs simultaneous upgrade waits,
+  - Two processes that each use a unit the other has to rebuild can't both
+    finish without one letting go; the younger one restarts with the
+    whole-directory lock after the grace period (10 s) and then runs after
+    the other, as stock Cargo would have. Needs simultaneous upgrade waits,
     i.e. edits during the build or tracked environment differences.
   - A command that starts while another is building a unit it needs waits for
     that unit during planning (letting go of everything else meanwhile), so it
@@ -124,9 +126,6 @@ Status: adopted
     dir). Two `cargo doc`s with different `--target-dir`s but one
     `build.build-dir` could write the same doc fingerprints at once, as with
     upstream's fine-grain locking.
-  - A process that gives up on a crossed rebuild fails instead of starting
-    over; restarting its compilation after the other exits would turn the
-    error into stock's serialised behaviour.
 - **Revisit when:** the job pool lands (blocking waits here should release
   job slots; and a pool slot must never be awaited while holding a unit's
   exclusive lock, or the "builders never wait" premise breaks).
@@ -159,3 +158,47 @@ Status: failed, fixed
   that already included the other run, so it waited for the other process to
   exit and ran the script again.
 - **Fix:** take the snapshot before `build_map`.
+
+## Crossed rebuilds: the younger process failed (2026-12-06, branch `dev/locking`, superseded)
+
+Status: superseded by restarting with the whole-directory lock
+
+- **Idea:** the first version of the oldest-waiter rule made the younger
+  waiter of a crossed pair fail with "Stopped waiting after 30s to avoid a
+  deadlock. Re-run the command, ...".
+- **Why not:** the fork must not add build failures; stock Cargo would have
+  run both commands one after the other.
+- **Fix:** giving up returns a `unit_locks::Restart` error. The job queue
+  doesn't report it (no "error:", no `build-finished` JSON), stops starting
+  jobs and lets running ones finish; `ops::compile_ws` then drops the build
+  runner (releasing every lock) and compiles again with
+  `BuildRunner::whole_directory_lock`, i.e. stock's exclusive
+  `.cargo-build-lock`, printing `Restarting with the whole build directory
+  locked, ...`. That wait holds nothing and ends when the per-unit processes
+  finish, and the second attempt can't be interfered with, so it succeeds
+  (or fails exactly as stock would). Other jobs of the giving-up process
+  that are in upgrade waits stop at once. Grace lowered from 30 s to 10 s,
+  since giving up now costs a restart, not a failure.
+- **Considered:** restarting with a fresh per-unit snapshot, with backoff.
+  As long as the oldest waiter runs, a fresh plan finds the same crossed
+  units dirty and would loop; bounding the loop ends in the whole-directory
+  lock anyway, so the restart goes there directly.
+- **Test:** `fork_locking::crossed_rebuilds_both_succeed` (both commands
+  succeed; `__CARGO_TEST_FORK_LOCK_PAUSE_MS` makes both plan before either
+  builds, so the rebuilds cross, and the test requires a restart
+  to have happened). Locally 6 of 6 runs pass.
+
+## Planning truncated fingerprints of units others were using (2026-12-06, branch `dev/locking`, bug fixed)
+
+Status: failed, fixed
+
+- **Bug:** `fingerprint::prepare_target` truncates a dirty unit's fingerprint
+  file while planning (so an interrupted build isn't mistaken for fresh).
+  Under per-unit locks planning only holds the unit shared, so another
+  command that had just found the unit fresh read an empty fingerprint
+  ("the fingerprint comparison turned up nothing obvious") and rebuilt it
+  too. Found while writing the crossed-rebuild test: it made crossings rare
+  and caused avoidable rebuilds.
+- **Fix:** for single-flight units the dirty job truncates the file after it
+  gets the exclusive lock, just before building. Test:
+  `fork_locking::planning_leaves_units_in_use_alone` (fails without the fix).

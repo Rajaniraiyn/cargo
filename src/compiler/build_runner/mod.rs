@@ -102,6 +102,10 @@ pub struct BuildRunner<'a, 'gctx> {
 
     /// The fork's per-unit locks, when [`LockingMode::Fork`] is in effect.
     pub unit_locks: Option<Arc<UnitLocks>>,
+
+    /// Use stock's whole-directory lock even if the `locking` deviation is
+    /// on: set when restarting after [`super::unit_locks::Restart`].
+    pub whole_directory_lock: bool,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -145,6 +149,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             lock_manager: Arc::new(LockManager::new()),
             locking: LockingMode::Coarse,
             unit_locks: None,
+            whole_directory_lock: false,
         })
     }
 
@@ -232,8 +237,24 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             fingerprint.clear_memoized();
         }
 
+        if let Some(locks) = &self.unit_locks {
+            locks.pause_for_tests(self.bcx.gctx);
+        }
+
         // Now that we've figured out everything that we're going to do, do it!
-        queue.execute(&mut self)?;
+        if let Err(e) = queue.execute(&mut self) {
+            if self
+                .unit_locks
+                .as_ref()
+                .is_some_and(|locks| locks.gave_up())
+            {
+                // Whatever else failed will fail again after the restart.
+                return Err(anyhow::Error::new(super::unit_locks::Restart::new(
+                    format!("gave up a lock wait ({e})"),
+                )));
+            }
+            return Err(e);
+        }
 
         // Add `OUT_DIR` to env vars if unit has a build script.
         let units_with_build_script = &self
@@ -458,7 +479,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             UserIntent::Doc { .. } | UserIntent::Doctest => ArtifactDirLock::Exclusive,
         };
         let gctx = self.bcx.gctx;
-        let locking = if gctx.fork()?.is_enabled(Deviation::Locking) {
+        let locking = if self.whole_directory_lock {
+            LockingMode::Coarse
+        } else if gctx.fork()?.is_enabled(Deviation::Locking) {
             LockingMode::Fork
         } else if gctx.cli_unstable().fine_grain_locking {
             LockingMode::UpstreamFineGrain

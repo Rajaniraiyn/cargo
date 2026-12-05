@@ -39,7 +39,10 @@
 //!    wait while holding.
 //! 3. **Dirty units** remember their stamp and release their shared lock as
 //!    soon as they are found dirty (holding it would stop anyone, including
-//!    us, from rebuilding the unit).
+//!    us, from rebuilding the unit). Planning never writes to a unit: stock
+//!    Cargo truncates a dirty unit's fingerprint while planning, which here
+//!    the job does once it holds the unit exclusively; otherwise a command
+//!    that found the unit fresh would see it change under its shared lock.
 //! 4. **Job time** (all of the unit's dependencies are done), for a dirty unit:
 //!    - *try* to lock it exclusively. On success, if the stamp changed and the
 //!      fingerprint on disk is the one we would write, someone else built it
@@ -81,16 +84,29 @@
 //!   `<build-dir>/<profile>/.cargo-lock-waiters/`, named by its start time
 //!   and pid, and holds a lock on its entry so that dead entries are
 //!   recognised. Only the **oldest live waiter waits indefinitely**. Any other
-//!   gives up after a grace period with an error, which releases its locks.
+//!   gives up after a grace period: its compilation stops starting jobs,
+//!   lets the running ones finish, and returns [`Restart`], which releases
+//!   all its unit and session locks (see 5).
 //! - **(d) Jobs of the same process** wait for each other only along the unit
 //!   graph, which is acyclic.
 //!
 //! So at any moment every process except possibly the oldest upgrade waiter
 //! is making progress or will stop within the grace period, and the oldest
 //! waiter waits only for processes that make progress and eventually exit.
-//! No cycle can persist. The only cost of the rule is that, in the rare case
-//! of two processes upgrade-waiting at once, the younger one fails with an
-//! explanation instead of waiting (stock Cargo would have serialised them).
+//! No cycle can persist.
+//!
+//! 5. **Restart.** A process that gave up compiles again from scratch the
+//!    stock way: `.cargo-build-lock` exclusive, no unit locks. That waits
+//!    (holding nothing, so it is an (a) wait) until every per-unit process
+//!    using the build directory has finished, then plans against what they
+//!    left, reusing what is fresh and rebuilding the rest; nothing can
+//!    interfere with it any more. So the younger process of a crossed pair
+//!    still succeeds, exactly as stock Cargo would have run it after the
+//!    other one. It restarts at most once, and the wait before the restart is
+//!    bounded by the grace period. (Processes that start later take the
+//!    build directory shared and may overtake the waiting restart, as they
+//!    can with a stock `cargo` waiting for the lock; they don't wait for it,
+//!    so this can delay the restart but never deadlock it.)
 //!
 //! # Platforms
 //!
@@ -110,7 +126,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -123,7 +139,7 @@ use crate::util::flock;
 use crate::util::{CargoResult, GlobalContext};
 
 /// How long a process that is not the oldest upgrade waiter keeps waiting.
-const DEFAULT_GRACE: Duration = Duration::from_secs(30);
+const DEFAULT_GRACE: Duration = Duration::from_secs(10);
 /// How many times the snapshot lets go of everything to wait for a unit
 /// that is being built, before it waits while holding the others.
 const SNAPSHOT_ROUNDS: usize = 8;
@@ -158,6 +174,36 @@ pub struct UnitLocks {
     grace: Duration,
     units: Mutex<HashMap<PathBuf, Arc<UnitLock>>>,
     waiting: Mutex<Waiting>,
+    /// Set once a job stopped an upgrade wait; see [`Restart`].
+    gave_up: AtomicBool,
+}
+
+/// The error a job returns when it stops an upgrade wait to break a possible
+/// cycle. It is not a build failure: the job queue doesn't report it, and
+/// `ops::compile_ws` restarts the compilation with the whole build directory
+/// locked (see the module docs).
+#[derive(Debug)]
+pub struct Restart {
+    reason: String,
+}
+
+impl std::fmt::Display for Restart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Restart {}
+
+impl Restart {
+    pub fn new(reason: String) -> Restart {
+        Restart { reason }
+    }
+
+    /// Whether `err` is, or was caused by, a [`Restart`].
+    pub fn is(err: &anyhow::Error) -> bool {
+        err.chain().any(|e| e.is::<Restart>())
+    }
 }
 
 /// This process's registration as an upgrade waiter.
@@ -214,6 +260,7 @@ impl UnitLocks {
             grace,
             units: Mutex::new(HashMap::default()),
             waiting: Mutex::new(Waiting::default()),
+            gave_up: AtomicBool::new(false),
         }
     }
 
@@ -363,6 +410,11 @@ impl UnitLocks {
         let mut not_oldest_since: Option<Instant> = None;
         let mut upgrade_started: Option<Instant> = None;
         loop {
+            if self.gave_up() {
+                // Another job of this process already gave up; the whole
+                // compilation is about to restart.
+                return Err(self.give_up(&lock.name));
+            }
             if lock.try_exclusive()? {
                 if built_elsewhere()? {
                     lock.downgrade()?;
@@ -407,19 +459,37 @@ impl UnitLocks {
             } else {
                 let since = *not_oldest_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= self.grace {
-                    bail!(
-                        "build unit {} is in use by another cargo process that may in turn \
-                         be waiting for this one\n\
-                         Stopped waiting after {:?} to avoid a deadlock. Re-run the command, \
-                         or set `CARGO_FORK_DISABLE=locking` to lock the whole build directory.",
-                        lock.name,
-                        self.grace
-                    );
+                    return Err(self.give_up(&lock.name));
                 }
             }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
+    }
+
+    /// For tests: wait between planning and running jobs, so that commands
+    /// started together have all planned before any of them builds.
+    pub fn pause_for_tests(&self, gctx: &GlobalContext) {
+        if let Some(ms) = gctx
+            .get_env("__CARGO_TEST_FORK_LOCK_PAUSE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+
+    /// Whether a job of this compilation has given up (see [`Restart`]).
+    pub fn gave_up(&self) -> bool {
+        self.gave_up.load(Ordering::SeqCst)
+    }
+
+    fn give_up(&self, unit: &str) -> anyhow::Error {
+        self.gave_up.store(true, Ordering::SeqCst);
+        anyhow::Error::new(Restart::new(format!(
+            "build unit {unit} is in use by another cargo process that may in turn be \
+             waiting for this one"
+        )))
     }
 
     /// Registers this process as an upgrade waiter until the guard is dropped.

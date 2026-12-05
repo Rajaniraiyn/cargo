@@ -52,7 +52,7 @@ pub(crate) mod trim_paths;
 mod unit;
 pub mod unit_dependencies;
 pub mod unit_graph;
-mod unit_locks;
+pub(crate) mod unit_locks;
 pub mod unused_deps;
 
 use cargo_util::collections::{HashMap, HashSet};
@@ -297,7 +297,18 @@ fn compile<'gctx>(
             let path = build_runner.files().build_unit_lock(unit);
             let stamp = locks.record_dirty(&path)?;
             let reusable = fingerprint::built_as_planned(build_runner, unit, script_output)?;
-            job.map_work(|build| locks.wrap(path, stamp, reusable, build, reuse));
+            // What `fingerprint::prepare_target` does for stock Cargo while
+            // planning, done here once the unit is ours alone.
+            let fingerprint_file = build_runner.files().fingerprint_file_path(unit, "");
+            job.map_work(|build| {
+                let build = Work::new(move |state| {
+                    if fingerprint_file.exists() {
+                        paths::write(&fingerprint_file, b"")?;
+                    }
+                    build.call(state)
+                });
+                locks.wrap(path, stamp, reusable, build, reuse)
+            });
         }
 
         if upstream_fine_grain && job.freshness().is_dirty() {

@@ -264,6 +264,9 @@ pub enum FixableWarnings {
 
 pub struct ErrorsDuringDrain {
     pub count: usize,
+    /// Fork `locking`: a job gave up a lock wait and the compilation will be
+    /// restarted (see `unit_locks::Restart`).
+    pub restart: bool,
 }
 
 struct ErrorToHandle {
@@ -832,7 +835,10 @@ impl<'gctx> DrainState<'gctx> {
         // successful and otherwise wait for pending work to finish if it failed
         // and then immediately return (or keep going, if requested by the build
         // config).
-        let mut errors = ErrorsDuringDrain { count: 0 };
+        let mut errors = ErrorsDuringDrain {
+            count: 0,
+            restart: false,
+        };
         // CAUTION! Do not use `?` or break out of the loop early. Every error
         // must be handled in such a way that the loop is still allowed to
         // drain event messages.
@@ -900,7 +906,7 @@ impl<'gctx> DrainState<'gctx> {
         {
             self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, e);
         }
-        if build_runner.bcx.build_config.emit_json() {
+        if build_runner.bcx.build_config.emit_json() && !errors.restart {
             let mut shell = build_runner.bcx.gctx.shell();
             let msg = machine_message::BuildFinished {
                 success: errors.count == 0,
@@ -943,7 +949,12 @@ impl<'gctx> DrainState<'gctx> {
         new_err: impl Into<ErrorToHandle>,
     ) {
         let new_err = new_err.into();
-        if new_err.print_always || err_state.count == 0 {
+        if crate::compiler::unit_locks::Restart::is(&new_err.error) {
+            // Not a failure: stop starting jobs, and let `compile_ws` restart.
+            tracing::debug!("{:?}", new_err.error);
+            err_state.restart = true;
+            err_state.count += 1;
+        } else if new_err.print_always || err_state.count == 0 {
             crate::display_error(&new_err.error, shell);
             if err_state.count == 0 && !self.active.is_empty() {
                 self.progress.indicate_error();
