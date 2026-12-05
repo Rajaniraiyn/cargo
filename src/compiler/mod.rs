@@ -1349,6 +1349,7 @@ fn build_base_args(
         .info(unit.kind)
         .should_embed_metadata()
     {
+        let target_info = build_runner.bcx.target_data.info(unit.kind);
         // Nightly rustc supports the -Zembed-metadata=no flag, which tells it to avoid including
         // full metadata in rlib/dylib artifacts, to save space on disk. In this case, metadata
         // will only be stored in .rmeta files.
@@ -1358,9 +1359,9 @@ fn build_base_args(
         // However, we do not want to pass --emit=metadata to artifacts that never produce useful
         // metadata, such as binaries, because that would just unnecessarily create empty .rmeta
         // files on disk.
-        if unit.benefits_from_no_embed_metadata() {
+        if unit.benefits_from_no_embed_metadata(target_info) {
             cmd.arg("--emit=dep-info,metadata,link");
-            cmd.args(&["-Z", "embed-metadata=no"]);
+            cmd.args(target_info.no_embed_metadata_args());
         } else {
             cmd.arg("--emit=dep-info,link");
         }
