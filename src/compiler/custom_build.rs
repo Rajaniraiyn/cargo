@@ -279,7 +279,14 @@ impl LinkArgTarget {
 
 /// Prepares a `Work` that executes the target as a custom build script.
 #[tracing::instrument(skip_all)]
-pub fn prepare(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+///
+/// Also returns, for the fork's `locking` deviation, the work to do instead of
+/// running the script if another cargo process runs it first (what a fresh
+/// unit does with the script's output), and a reader of that output.
+pub fn prepare(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<(Job, Work, Option<OutputReader>)> {
     let metadata = build_runner.get_run_build_script_metadata(unit);
     if build_runner
         .build_script_outputs
@@ -288,7 +295,11 @@ pub fn prepare(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         .contains_key(metadata)
     {
         // The output is already set, thus the build script is overridden.
-        fingerprint::prepare_target(build_runner, unit, false)
+        Ok((
+            fingerprint::prepare_target(build_runner, unit, false)?,
+            Work::noop(),
+            None,
+        ))
     } else {
         build_work(build_runner, unit)
     }
@@ -329,7 +340,13 @@ fn emit_build_output(
 /// * Create the output dir (`OUT_DIR`) for the build script output.
 /// * Determine if the build script needs a re-run.
 /// * Run the build script and store its output.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+/// Reads a build script's output file.
+pub type OutputReader = Box<dyn Fn() -> CargoResult<BuildOutput> + Send>;
+
+fn build_work(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<(Job, Work, Option<OutputReader>)> {
     assert!(unit.mode.is_run_custom_build());
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
@@ -722,32 +739,62 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     // Now that we've prepared our work-to-do, we need to prepare the fresh work
     // itself to run when we actually end up just discarding what we calculated
     // above.
-    let fresh = Work::new(move |state| {
-        let (id, library_name, pkg_descr, build_script_outputs, output_file, script_out_dir) = all;
-        let output = match prev_output {
-            Some(output) => output,
-            None => BuildOutput::parse_file(
+    //
+    // If another cargo process runs the script for us (fork `locking`
+    // deviation), its output is read back the same way, but from the file it
+    // just wrote rather than from the previous run.
+    let reader: OutputReader = {
+        let (_, library_name, pkg_descr, _, output_file, script_out_dir) = all.clone();
+        let targets = targets_fresh.clone();
+        let msrv = msrv_fresh.clone();
+        Box::new(move || {
+            BuildOutput::parse_file(
                 &output_file,
-                library_name,
+                library_name.clone(),
                 &pkg_descr,
-                &prev_script_out_dir,
+                &script_out_dir,
                 &script_out_dir,
                 nightly_features_allowed,
-                &targets_fresh,
-                &msrv_fresh,
-            )?,
-        };
+                &targets,
+                &msrv,
+            )
+        })
+    };
+    let fresh_work = move |prev_output: Option<BuildOutput>,
+                           prev_script_out_dir: Option<PathBuf>| {
+        let (id, library_name, pkg_descr, build_script_outputs, output_file, script_out_dir) =
+            all.clone();
+        let prev_script_out_dir = prev_script_out_dir.unwrap_or_else(|| script_out_dir.clone());
+        let targets_fresh = targets_fresh.clone();
+        let msrv_fresh = msrv_fresh.clone();
+        Work::new(move |state| {
+            let output = match prev_output {
+                Some(output) => output,
+                None => BuildOutput::parse_file(
+                    &output_file,
+                    library_name,
+                    &pkg_descr,
+                    &prev_script_out_dir,
+                    &script_out_dir,
+                    nightly_features_allowed,
+                    &targets_fresh,
+                    &msrv_fresh,
+                )?,
+            };
 
-        if json_messages {
-            emit_build_output(state, &output, script_out_dir.as_path(), id)?;
-        }
+            if json_messages {
+                emit_build_output(state, &output, script_out_dir.as_path(), id)?;
+            }
 
-        build_script_outputs
-            .lock()
-            .unwrap()
-            .insert(id, metadata_hash, output);
-        Ok(())
-    });
+            build_script_outputs
+                .lock()
+                .unwrap()
+                .insert(id, metadata_hash, output);
+            Ok(())
+        })
+    };
+    let reuse = fresh_work(None, None);
+    let fresh = fresh_work(prev_output, Some(prev_script_out_dir));
 
     let mut job = fingerprint::prepare_target(build_runner, unit, false)?;
     if job.freshness().is_dirty() {
@@ -755,7 +802,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     } else {
         job.before(fresh);
     }
-    Ok(job)
+    Ok((job, reuse, Some(reader)))
 }
 
 /// When a build script run fails, store only log messages, and nuke other

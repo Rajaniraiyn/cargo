@@ -556,16 +556,19 @@ pub fn prepare_target(
     // Fork (`content-freshness`): a complete current generation is moved aside
     // instead, so a later build can switch back to it (see
     // `content::UnitGenerations`). That also leaves no fingerprint behind.
+    //
+    // Fork `locking`: other processes may be using the unit (we only hold it
+    // shared while planning), so the job does both once it holds the unit
+    // exclusively (see `compiler::compile` and [`GenerationStash`]).
     observe_inputs(build_runner, unit, &fingerprint)?;
-    if let Some(generations) = unit_generations(build_runner, unit)
-        && paths::read(&loc).is_ok_and(|hash| !hash.is_empty())
-        && fingerprint.outputs.iter().all(|o| o.exists())
+    let truncated_by_job =
+        build_runner.unit_locks.is_some() && crate::compiler::unit_locks::is_single_flight(unit);
+    if !truncated_by_job
+        && let Some(stash) = GenerationStash::new(build_runner, unit, &fingerprint)
     {
-        if let Err(e) = generations.stash_current() {
-            debug!("failed to keep previous generation of {}: {e}", unit.pkg);
-        }
+        stash.run();
     }
-    if loc.exists() {
+    if loc.exists() && !truncated_by_job {
         // Truncate instead of delete so that compare_old_fingerprint will
         // still log the reason for the fingerprint failure instead of just
         // reporting "failed to read fingerprint" during the next build if
@@ -636,6 +639,70 @@ pub fn prepare_target(
     };
 
     Ok(Job::new_dirty(write_fingerprint, dirty_reason))
+}
+
+/// Fork `locking` deviation: for a dirty unit, returns a check of whether the
+/// fingerprint on disk is the one this process would write after building it,
+/// i.e. whether another cargo process built it exactly as we would have.
+///
+/// For a build script run, `output` reads the output the other process's run
+/// just wrote; the `local` part of our fingerprint is first recomputed from it,
+/// as [`prepare_target`] does after running the script ourselves. Otherwise a
+/// script run for the first time would never match.
+pub(crate) fn built_as_planned(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    output: Option<Box<dyn Fn() -> CargoResult<super::custom_build::BuildOutput> + Send>>,
+) -> CargoResult<Box<dyn Fn() -> bool + Send>> {
+    let fingerprint = Arc::clone(&build_runner.fingerprints[unit]);
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let regen_local = match output {
+        Some(output)
+            if unit.mode.is_run_custom_build()
+                && build_script_override_fingerprint(build_runner, unit).is_none() =>
+        {
+            let output_path = build_runner.build_explicit_deps[unit]
+                .build_script_output
+                .clone();
+            let pkg_root = unit.pkg.root().to_path_buf();
+            let build_dir = build_root(build_runner);
+            let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+            Some(move || -> CargoResult<()> {
+                let output = output()?;
+                let deps = BuildDeps::new(&output_path, Some(&output));
+                // Same as `build_script_local_fingerprints` with no package
+                // fingerprint: scripts without `rerun-if` keep their `local`.
+                if !deps.rerun_if_changed.is_empty() || !deps.rerun_if_env_changed.is_empty() {
+                    let local = local_fingerprints_deps(&deps, &build_dir, &pkg_root, &env_config);
+                    *fingerprint.local.lock().unwrap() = local;
+                }
+                Ok(())
+            })
+        }
+        _ => None,
+    };
+    let fingerprint = Arc::clone(&build_runner.fingerprints[unit]);
+    Ok(Box::new(move || {
+        let Ok(on_disk) = fs::read_to_string(&loc) else {
+            return false;
+        };
+        if let Some(regen_local) = &regen_local {
+            if let Err(e) = regen_local() {
+                debug!(
+                    "can't read build script output for {}: {e:#}",
+                    loc.display()
+                );
+                return false;
+            }
+            fingerprint.clear_memoized();
+        }
+        let expected = util::to_hex(fingerprint.hash_u64());
+        debug!(
+            "built elsewhere? on disk {on_disk:?}, ours {expected:?} ({})",
+            loc.display()
+        );
+        on_disk == expected
+    }))
 }
 
 /// Dependency edge information for fingerprints. This is generated for each
@@ -1797,7 +1864,19 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
                 &timestamp_file,
             )?;
             if let Some(prev_fs_status) = prev_fs_status {
-                match generations.swap() {
+                // Fork `locking`: planning holds the unit only shared, so the
+                // swap needs it exclusively for a moment. If anyone else is
+                // using it, the unit is just rebuilt instead.
+                let swapped = match build_runner.unit_locks.clone() {
+                    Some(locks) => {
+                        let path = build_runner.files().build_unit_lock(unit);
+                        locks
+                            .try_rewrite_now(&path, || generations.swap())?
+                            .unwrap_or_else(|| Err(std::io::Error::other("unit in use")))
+                    }
+                    None => generations.swap(),
+                };
+                match swapped {
                     Ok(()) => {
                         debug!("switched {} to its previous generation", unit.pkg);
                         fingerprint.fs_status = prev_fs_status;
@@ -1816,6 +1895,50 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         .fingerprints
         .insert(unit.clone(), Arc::clone(&fingerprint));
     Ok(fingerprint)
+}
+
+/// Moving a unit's current generation aside before it is rebuilt (fork
+/// `content-freshness`), so a later build can switch back to it.
+///
+/// Without per-unit locks this happens while planning ([`prepare_target`]);
+/// with them, in the unit's job once it holds the unit exclusively.
+pub struct GenerationStash {
+    generations: content::UnitGenerations,
+    fingerprint_file: PathBuf,
+    outputs: Vec<PathBuf>,
+}
+
+impl GenerationStash {
+    pub fn new(
+        build_runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        fingerprint: &Fingerprint,
+    ) -> Option<GenerationStash> {
+        Some(GenerationStash {
+            generations: unit_generations(build_runner, unit)?,
+            fingerprint_file: build_runner.files().fingerprint_file_path(unit, ""),
+            outputs: fingerprint.outputs.clone(),
+        })
+    }
+
+    /// Like [`GenerationStash::new`], for a unit whose fingerprint has been
+    /// computed.
+    pub fn for_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<GenerationStash> {
+        let fingerprint = build_runner.fingerprints.get(unit)?.clone();
+        GenerationStash::new(build_runner, unit, &fingerprint)
+    }
+
+    /// Stashes the current generation if it is complete. Failure only costs
+    /// the previous generation.
+    pub fn run(&self) {
+        if paths::read(&self.fingerprint_file).is_ok_and(|hash| !hash.is_empty())
+            && self.outputs.iter().all(|o| o.exists())
+        {
+            if let Err(e) = self.generations.stash_current() {
+                debug!("failed to keep previous generation: {e}");
+            }
+        }
+    }
 }
 
 /// Whether `unit` uses the fork's content freshness (see [`content`]).
@@ -1839,9 +1962,11 @@ fn content_stat_cache(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option
 /// only if switching outputs can't break debugging: with unpacked split
 /// debuginfo, the binary refers to object files that may live outside `out/`
 /// (in `incremental/`), so those units don't keep a previous generation.
-/// Switching happens while computing fingerprints, so it also requires the
-/// build directory to be locked exclusively, which `-Zfine-grain-locking`
-/// doesn't do at that point.
+/// Switching happens while computing fingerprints, so it needs the unit to
+/// itself: either the build directory is locked exclusively (stock locking),
+/// or the fork's per-unit lock is taken exclusively for the switch
+/// ([`UnitLocks::try_rewrite_now`](crate::compiler::unit_locks::UnitLocks::try_rewrite_now)).
+/// `-Zfine-grain-locking` offers neither at that point.
 fn unit_generations(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
