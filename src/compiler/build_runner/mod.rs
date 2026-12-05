@@ -63,6 +63,9 @@ pub struct BuildRunner<'a, 'gctx> {
     pub build_scripts: HashMap<Unit, Arc<BuildScripts>>,
     /// Job server client to manage concurrency with other processes.
     pub jobserver: Client,
+    /// The machine-wide job pool that feeds `jobserver`, if the `job-pool`
+    /// deviation applies. Started by the job queue.
+    pub job_pool: Option<crate::util::job_pool::JobPoolPlan>,
     /// "Primary" packages are the ones the user selected on the command-line
     /// with `-p` flags. If no flags are specified, then it is the defaults
     /// based on the current directory and the default workspace members.
@@ -115,6 +118,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 client
             }
         };
+        // Background-looking builds: an IDE's `cargo check --message-format=json`.
+        let background_hint = matches!(bcx.build_config.intent, UserIntent::Check { .. })
+            && bcx.build_config.emit_json();
+        let job_pool =
+            crate::util::job_pool::JobPoolPlan::new(bcx.gctx, bcx.jobs(), background_hint)?;
 
         Ok(Self {
             bcx,
@@ -127,6 +135,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             build_scripts: HashMap::default(),
             build_explicit_deps: HashMap::default(),
             jobserver,
+            job_pool,
             primary_packages: HashSet::default(),
             files: None,
             rmeta_required: HashSet::default(),

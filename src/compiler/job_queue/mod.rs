@@ -124,6 +124,8 @@ use std::{env, io};
 
 use anyhow::{Context as _, format_err};
 use jobserver::{Acquired, HelperThread};
+
+use crate::util::job_pool::JobPool;
 use semver::Version;
 use tracing::{debug, trace};
 
@@ -206,6 +208,9 @@ struct DrainState<'gctx> {
     /// retrieved from the `queue`. We eagerly pull jobs off the main queue to
     /// allow us to request jobserver tokens pretty early.
     pending_queue: Vec<(Unit, Job, usize)>,
+
+    /// The machine-wide job pool feeding our jobserver (`job-pool` deviation).
+    pool: Option<JobPool>,
     print: DiagnosticPrinter<'gctx>,
 
     /// How many jobs we've finished
@@ -520,6 +525,7 @@ impl<'gctx> JobQueue<'gctx> {
                 .collect(),
             tokens: Vec::new(),
             pending_queue: Vec::new(),
+            pool: None,
             print: DiagnosticPrinter::new(
                 build_runner.bcx.gctx,
                 &build_runner.bcx.rustc().workspace_wrapper,
@@ -527,6 +533,17 @@ impl<'gctx> JobQueue<'gctx> {
             finished: 0,
             per_package_future_incompat_reports: Vec::new(),
         };
+
+        // Start the machine-wide pool before anything takes tokens: it empties
+        // the jobserver and refills it from the slots it holds. If it can't
+        // start, the jobserver keeps its tokens and works like stock Cargo.
+        let mut state = state;
+        if let Some(plan) = build_runner.job_pool.take() {
+            match JobPool::start(plan, &build_runner.jobserver) {
+                Ok(pool) => state.pool = Some(pool),
+                Err(e) => tracing::debug!("job pool not started: {e}"),
+            }
+        }
 
         // Create a helper thread for acquiring jobserver tokens
         let messages = state.messages.clone();
@@ -585,6 +602,21 @@ impl<'gctx> DrainState<'gctx> {
             }
         }
 
+        // Hand free tokens back to the machine-wide pool if it asks, e.g. when
+        // other cargo processes are waiting. Re-request one for pending work so
+        // we queue for a slot like everyone else.
+        if let Some(pool) = &self.pool {
+            while self.tokens.len() + 1 > self.active.len() && pool.try_yield() {
+                let Some(token) = self.tokens.pop() else {
+                    break;
+                };
+                token.drop_without_releasing();
+                if !self.pending_queue.is_empty() {
+                    jobserver_helper.request_token();
+                }
+            }
+        }
+
         // Now that we've learned of all possible work that we can execute
         // try to spawn it so long as we've got a jobserver token which says
         // we're able to perform some parallel work.
@@ -608,6 +640,15 @@ impl<'gctx> DrainState<'gctx> {
         }
 
         Ok(())
+    }
+
+    /// Tells the machine-wide pool how many jobs run and how many tokens we
+    /// still wait for.
+    fn update_pool(&self) {
+        if let Some(pool) = &self.pool {
+            let wanted = (self.active.len() + self.pending_queue.len()).saturating_sub(1);
+            pool.update(self.active.len(), wanted.saturating_sub(self.tokens.len()));
+        }
     }
 
     fn has_extra_tokens(&self) -> bool {
@@ -786,6 +827,7 @@ impl<'gctx> DrainState<'gctx> {
             loop {
                 self.tick_progress();
                 self.tokens.truncate(self.active.len() - 1);
+                self.update_pool();
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
                         events.push(message);
@@ -839,6 +881,7 @@ impl<'gctx> DrainState<'gctx> {
             if self.active.is_empty() {
                 break;
             }
+            self.update_pool();
 
             // And finally, before we block waiting for the next event, drop any
             // excess tokens we may have accidentally acquired. Due to how our
