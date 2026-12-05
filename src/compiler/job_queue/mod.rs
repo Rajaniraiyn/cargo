@@ -360,6 +360,8 @@ enum Message {
     Run(JobId, String),
     Stdout(String),
     Stderr(String),
+    /// A `Blocking` status: the job waits for another cargo process.
+    Blocking(String),
 
     // This is for general stderr output from subprocesses
     Diagnostic {
@@ -637,6 +639,13 @@ impl<'gctx> DrainState<'gctx> {
                 let mut shell = build_runner.bcx.gctx.shell();
                 shell.print_ansi_stderr(err.as_bytes())?;
                 shell.err().write_all(b"\n")?;
+            }
+            Message::Blocking(msg) => {
+                build_runner.bcx.gctx.shell().status_with_color(
+                    "Blocking",
+                    msg,
+                    &crate::util::style::NOTE,
+                )?;
             }
             Message::Diagnostic {
                 id,

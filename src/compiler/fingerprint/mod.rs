@@ -592,6 +592,70 @@ pub fn prepare_target(
     Ok(Job::new_dirty(write_fingerprint, dirty_reason))
 }
 
+/// Fork `locking` deviation: for a dirty unit, returns a check of whether the
+/// fingerprint on disk is the one this process would write after building it,
+/// i.e. whether another cargo process built it exactly as we would have.
+///
+/// For a build script run, `output` reads the output the other process's run
+/// just wrote; the `local` part of our fingerprint is first recomputed from it,
+/// as [`prepare_target`] does after running the script ourselves. Otherwise a
+/// script run for the first time would never match.
+pub(crate) fn built_as_planned(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    output: Option<Box<dyn Fn() -> CargoResult<super::custom_build::BuildOutput> + Send>>,
+) -> CargoResult<Box<dyn Fn() -> bool + Send>> {
+    let fingerprint = Arc::clone(&build_runner.fingerprints[unit]);
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let regen_local = match output {
+        Some(output)
+            if unit.mode.is_run_custom_build()
+                && build_script_override_fingerprint(build_runner, unit).is_none() =>
+        {
+            let output_path = build_runner.build_explicit_deps[unit]
+                .build_script_output
+                .clone();
+            let pkg_root = unit.pkg.root().to_path_buf();
+            let build_dir = build_root(build_runner);
+            let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+            Some(move || -> CargoResult<()> {
+                let output = output()?;
+                let deps = BuildDeps::new(&output_path, Some(&output));
+                // Same as `build_script_local_fingerprints` with no package
+                // fingerprint: scripts without `rerun-if` keep their `local`.
+                if !deps.rerun_if_changed.is_empty() || !deps.rerun_if_env_changed.is_empty() {
+                    let local = local_fingerprints_deps(&deps, &build_dir, &pkg_root, &env_config);
+                    *fingerprint.local.lock().unwrap() = local;
+                }
+                Ok(())
+            })
+        }
+        _ => None,
+    };
+    let fingerprint = Arc::clone(&build_runner.fingerprints[unit]);
+    Ok(Box::new(move || {
+        let Ok(on_disk) = fs::read_to_string(&loc) else {
+            return false;
+        };
+        if let Some(regen_local) = &regen_local {
+            if let Err(e) = regen_local() {
+                debug!(
+                    "can't read build script output for {}: {e:#}",
+                    loc.display()
+                );
+                return false;
+            }
+            fingerprint.clear_memoized();
+        }
+        let expected = util::to_hex(fingerprint.hash_u64());
+        debug!(
+            "built elsewhere? on disk {on_disk:?}, ours {expected:?} ({})",
+            loc.display()
+        );
+        on_disk == expected
+    }))
+}
+
 /// Dependency edge information for fingerprints. This is generated for each
 /// dependency and is stored in a [`Fingerprint`].
 #[derive(Clone)]

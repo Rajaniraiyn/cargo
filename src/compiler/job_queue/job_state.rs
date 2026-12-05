@@ -87,6 +87,11 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.messages.push(Message::Run(self.id, cmd.to_string()));
     }
 
+    /// Prints a `Blocking` status, for a job that waits on another cargo.
+    pub fn blocking(&self, msg: String) {
+        self.messages.push(Message::Blocking(msg));
+    }
+
     pub fn stdout(&self, stdout: String) -> CargoResult<()> {
         if let Some(dedupe) = self.output {
             writeln!(dedupe.gctx.shell().out(), "{}", stdout)?;

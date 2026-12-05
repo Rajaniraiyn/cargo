@@ -52,6 +52,7 @@ pub(crate) mod trim_paths;
 mod unit;
 pub mod unit_dependencies;
 pub mod unit_graph;
+mod unit_locks;
 pub mod unused_deps;
 
 use cargo_util::collections::{HashMap, HashSet};
@@ -100,6 +101,7 @@ use self::trim_paths::trim_paths_args_rustdoc;
 use self::unit_graph::UnitDep;
 
 use crate::compiler::future_incompat::FutureIncompatReport;
+use crate::compiler::layout::LockingMode;
 use crate::compiler::locking::LockKey;
 use crate::compiler::timings::SectionTiming;
 pub use crate::compiler::unit::Unit;
@@ -202,7 +204,8 @@ fn compile<'gctx>(
         return Ok(());
     }
 
-    let lock = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
+    let upstream_fine_grain = build_runner.locking == LockingMode::UpstreamFineGrain;
+    let lock = if upstream_fine_grain {
         Some(build_runner.lock_manager.lock_shared(build_runner, unit)?)
     } else {
         None
@@ -233,14 +236,33 @@ fn compile<'gctx>(
         // we've got everything constructed.
         fingerprint::prepare_init(build_runner, unit)?;
 
+        // What a dirty unit does instead of building if another cargo process
+        // builds it first (fork `locking` deviation).
+        let mut reuse = None;
+        let mut script_output = None;
         let mut job = if unit.mode.is_run_custom_build() {
-            custom_build::prepare(build_runner, unit)?
+            let (job, fresh, output) = custom_build::prepare(build_runner, unit)?;
+            reuse = Some(fresh);
+            script_output = output;
+            job
         } else if unit.mode.is_doc_test() {
             // We run these targets later, so this is just a no-op for now.
             Job::new_fresh()
         } else {
             let force = exec.force_rebuild(unit) || force_rebuild;
             let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
+            if job.freshness().is_dirty() && build_runner.unit_locks.is_some() {
+                let output_options = OutputOptions::for_fresh(build_runner, unit);
+                let manifest = ManifestErrorContext::new(build_runner, unit);
+                let work = replay_output_cache(
+                    unit.pkg.package_id(),
+                    manifest,
+                    &unit.target,
+                    build_runner.files().message_cache_path(unit),
+                    output_options,
+                );
+                reuse = Some(work.then(link_targets(build_runner, unit, true)?));
+            }
             job.before(if job.freshness().is_dirty() {
                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
                     rustdoc(build_runner, unit)?
@@ -267,7 +289,18 @@ fn compile<'gctx>(
 
         // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
         // lock before starting, then downgrade to a shared lock after the job is finished.
-        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty() {
+        if let Some(locks) = build_runner.unit_locks.clone()
+            && job.freshness().is_dirty()
+            && let Some(reuse) = reuse
+            && unit_locks::is_locked(unit)
+        {
+            let path = build_runner.files().build_unit_lock(unit);
+            let stamp = locks.record_dirty(&path)?;
+            let reusable = fingerprint::built_as_planned(build_runner, unit, script_output)?;
+            job.map_work(|build| locks.wrap(path, stamp, reusable, build, reuse));
+        }
+
+        if upstream_fine_grain && job.freshness().is_dirty() {
             if let Some(lock) = lock {
                 // Here we unlock the current shared lock to avoid deadlocking with other cargo
                 // processes. Then we configure our compile job to take an exclusive lock
@@ -654,6 +687,7 @@ fn link_targets(
     let features = unit.features.iter().map(|s| s.to_string()).collect();
     let json_messages = bcx.build_config.emit_json();
     let executable = build_runner.get_executable(unit)?;
+    let shared_artifact_dir = build_runner.locking == LockingMode::Fork;
     let mut target = Target::clone(&unit.target);
     if let TargetSourcePath::Metabuild = target.src_path() {
         // Give it something to serialize.
@@ -682,7 +716,11 @@ fn link_targets(
                 continue;
             };
             destinations.push(dst.clone());
-            paths::link_or_copy(src, dst)?;
+            if shared_artifact_dir {
+                unit_locks::link_or_copy_atomic(src, dst)?;
+            } else {
+                paths::link_or_copy(src, dst)?;
+            }
             if let Some(ref path) = output.export_path {
                 let export_dir = export_dir.as_ref().unwrap();
                 paths::create_dir_all(export_dir)?;
