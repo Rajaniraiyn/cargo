@@ -831,7 +831,9 @@ impl Feeder {
         if !self.extras.is_empty() {
             at(self.next_policy);
         }
-        deadline.saturating_duration_since(now)
+        deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_micros(500))
     }
 
     fn step(&mut self, now: Instant) -> io::Result<()> {
@@ -956,8 +958,23 @@ impl Feeder {
             waiting = true; // still waiting; the token was not used yet
         }
         self.set_waiting(waiting)?;
-        // Slots from waiter threads that turned out not to be needed.
-        self.spare.clear();
+        // Slots from waiter threads are kept while we still want tokens, so
+        // a waiter doesn't lose its place to a momentary lull.
+        if unmet == 0 || !room {
+            self.spare.clear();
+        }
+
+        // Push every deadline that has passed without action into the future,
+        // so the feeder never spins.
+        if self.probe.check_at.is_none() && now >= self.probe.next {
+            self.probe.next = now + self.probe.backoff;
+        }
+        if now >= self.next_rescan {
+            self.next_rescan = now + RESCAN;
+        }
+        if self.idle_since.is_some_and(|t| now >= t + IDLE) {
+            self.idle_since = Some(now);
+        }
         Ok(())
     }
 }
