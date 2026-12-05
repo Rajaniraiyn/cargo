@@ -19,13 +19,15 @@ use jobserver::Client;
 
 use super::RustdocFingerprint;
 use super::custom_build::{self, BuildDeps, BuildScriptOutputs, BuildScripts};
-use super::fingerprint::{Checksum, Fingerprint};
+use super::fingerprint::{Checksum, Fingerprint, StatCache};
 use super::job_queue::JobQueue;
 use super::layout::Layout;
 use super::lto::Lto;
 use super::unit_graph::UnitDep;
 use super::unused_deps::UnusedDepState;
 use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileFlavor};
+use crate::context::FingerprintMethod;
+use crate::fork::Deviation;
 
 mod compilation_files;
 use self::compilation_files::CompilationFiles;
@@ -54,6 +56,13 @@ pub struct BuildRunner<'a, 'gctx> {
     pub mtime_cache: HashMap<PathBuf, FileTime>,
     /// Cache of file checksums to reduce filesystem reads.
     pub checksum_cache: HashMap<PathBuf, Checksum>,
+    /// Fork (`content-freshness`): whether path units are fresh by content,
+    /// with Cargo hashing their inputs (see `fingerprint::content`).
+    pub fork_content: bool,
+    /// Fork (`content-freshness`): checksums by file stat, kept across builds.
+    pub stat_cache: Option<Arc<StatCache>>,
+    /// Fork (`lean-writes`): don't rewrite files whose content is unchanged.
+    pub lean_writes: bool,
     /// A set used to track which units have been compiled.
     /// A unit may appear in the job graph multiple times as a dependency of
     /// multiple packages, but it only needs to run once.
@@ -116,8 +125,23 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         };
 
+        let fork = bcx.gctx.fork()?;
+        // An explicit `build.fingerprint` wins; `-Zchecksum-freshness` keeps
+        // upstream's implementation, where rustc emits the checksums.
+        let fork_content = fork.is_enabled(Deviation::ContentFreshness)
+            && !bcx.gctx.cli_unstable().checksum_freshness
+            && bcx.gctx.build_config()?.fingerprint != Some(FingerprintMethod::Mtime);
+        let stat_cache = fork_content.then(|| {
+            let path = bcx.ws.build_dir().into_path_unlocked();
+            Arc::new(StatCache::new(path.join(".fork-stat-cache")))
+        });
+        let lean_writes = fork.is_enabled(Deviation::LeanWrites);
+
         Ok(Self {
             bcx,
+            fork_content,
+            stat_cache,
+            lean_writes,
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             fingerprints: HashMap::default(),
@@ -205,7 +229,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
 
         // Now that we've figured out everything that we're going to do, do it!
-        queue.execute(&mut self)?;
+        let result = queue.execute(&mut self);
+        if let Some(stat_cache) = &self.stat_cache {
+            stat_cache.save();
+        }
+        result?;
 
         // Add `OUT_DIR` to env vars if unit has a build script.
         let units_with_build_script = &self

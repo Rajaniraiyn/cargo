@@ -14,7 +14,9 @@ use crate::prelude::*;
 use cargo_test_support::assert_deps_contains;
 use cargo_test_support::paths;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{basic_lib_manifest, basic_manifest, project, rustc_host, str};
+use cargo_test_support::{
+    basic_lib_manifest, basic_manifest, fork_stock_mode, project, rustc_host, str,
+};
 use filetime::FileTime;
 
 #[cargo_test]
@@ -35,21 +37,41 @@ See https://doc.rust-lang.org/book/appendix-07-nightly-rust.html for more inform
 #[cargo_test]
 fn warn_on_missing_feature() {
     let p = project().file("src/main.rs", "fn main() {}").build();
-    p.cargo("check")
-        .env("CARGO_BUILD_FINGERPRINT", "content")
-        .with_stderr_data(str![[r#"
+    // Fork (`content-freshness`): content freshness works without the flag.
+    let expected = if fork_stock_mode() {
+        str![[r#"
 [WARNING] ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
-        .run();
-    p.cargo("check")
-        .env("CARGO_BUILD_FINGERPRINT", "mtime")
-        .with_stderr_data(str![[r#"
+"#]]
+    } else {
+        str![[r#"
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]
+    };
+    p.cargo("check")
+        .env("CARGO_BUILD_FINGERPRINT", "content")
+        .with_stderr_data(expected)
+        .run();
+    // Fork: the first check used content, so switching to mtime rebuilds.
+    let expected = if fork_stock_mode() {
+        str![[r#"
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+    } else {
+        str![[r#"
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+    };
+    p.cargo("check")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .with_stderr_data(expected)
         .run();
 }
 

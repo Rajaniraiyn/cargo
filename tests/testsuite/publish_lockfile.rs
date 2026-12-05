@@ -97,14 +97,14 @@ src/main.rs
 "#]])
         .run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [PACKAGING] foo v0.0.1 ([ROOT]/foo)
 [PACKAGED] 4 files, [FILE_SIZE]B ([FILE_SIZE]B compressed)
 [VERIFYING] foo v0.0.1 ([ROOT]/foo)
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();

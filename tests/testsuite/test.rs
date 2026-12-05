@@ -2974,7 +2974,7 @@ fn bin_does_not_rebuild_tests() {
 
     p.cargo("test -v --no-run")
         .with_stderr_data(str![[r#"
-[DIRTY] foo v0.0.1 ([ROOT]/foo): the file `src/main.rs` has changed ([..])
+[DIRTY] foo v0.0.1 ([ROOT]/foo): [..]`src/main.rs`[..]
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..] src/main.rs [..]`
 [RUNNING] `rustc [..] src/main.rs [..]`

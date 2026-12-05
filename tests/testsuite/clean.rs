@@ -799,7 +799,10 @@ fn assert_all_clean(build_dir: &Path) {
     }) {
         let entry = entry.unwrap();
         let path = entry.path();
+        // Fork (`content-freshness`): `.fork-stat-cache` is shared by the
+        // whole build dir, like `.rustc_info.json`.
         if let ".rustc_info.json"
+        | ".fork-stat-cache"
         | ".cargo-lock"
         | ".cargo-build-lock"
         | ".cargo-artifact-lock"

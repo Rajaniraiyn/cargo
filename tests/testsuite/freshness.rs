@@ -1389,15 +1389,25 @@ fn edition_change_invalidates() {
             MANIFEST
         ),
     );
-    p.cargo("build")
-        .with_stderr_data(str![[r#"
+    // Fork (`content-freshness`): the library is back to edition 2015, which
+    // the previous generation was built with, so it is switched back in.
+    let expected = if !crate::fork_freshness::fork_generations() {
+        str![[r#"
 [WARNING] Cargo.toml: `edition` is set on library `foo` which is deprecated
 [WARNING] `foo` (manifest) generated 1 warning
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
-        .run();
+"#]]
+    } else {
+        str![[r#"
+[WARNING] Cargo.toml: `edition` is set on library `foo` which is deprecated
+[WARNING] `foo` (manifest) generated 1 warning
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+    };
+    p.cargo("build").with_stderr_data(expected).run();
     p.cargo("build -v")
         .with_stderr_data(str![[r#"
 [WARNING] Cargo.toml: `edition` is set on library `foo` which is deprecated
@@ -1648,16 +1658,23 @@ LLVM version: 9.0
     assert_eq!(check("nightly1", true), nightly1_name);
     assert_eq!(check("nightly2", false), nightly1_name); // same as before
     assert_eq!(check("nightly2", true), nightly1_name);
-    // Should rebuild going back to nightly1.
-    assert_eq!(check("nightly1", false), nightly1_name);
+    // Should rebuild going back to nightly1. Fork (`content-freshness`): the
+    // previous generation, built by nightly1, is switched back in instead.
+    assert_eq!(
+        check("nightly1", crate::fork_freshness::fork_generations()),
+        nightly1_name
+    );
 
     let beta1_name = check("beta1", false);
     assert_ne!(beta1_name, nightly1_name);
     assert_eq!(check("beta1", true), beta1_name);
     assert_eq!(check("beta2", false), beta1_name); // same as before
     assert_eq!(check("beta2", true), beta1_name);
-    // Should rebuild going back to beta1.
-    assert_eq!(check("beta1", false), beta1_name);
+    // Should rebuild going back to beta1 (fork: or switch back, see above).
+    assert_eq!(
+        check("beta1", crate::fork_freshness::fork_generations()),
+        beta1_name
+    );
 
     let stable1_name = check("stable1", false);
     assert_ne!(stable1_name, nightly1_name);
