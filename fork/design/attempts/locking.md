@@ -78,7 +78,35 @@ Status: adopted
   `build`, `build --tests` at once from clean, 12 runs):** no hangs; every
   rustc and build script invocation happened exactly once across the four
   processes (24 invocations, the same as running them one after another).
-  Benchmarks: see below.
+- **Benchmarks (CI, `fork-bench.yml` run 47566425848, ripgrep, fork-stock →
+  fork, same binary):**
+
+  | OS | step | wall | CPU | lock msgs (of which build dir) |
+  |---|---|---|---|---|
+  | Linux | build+check+clippy+test, cold | 16.61 → 14.23 s | 47.7 → 54.0 s | 15 → 92 (≥3 → 0) |
+  | Linux | same, after leaf edit | 3.51 → 2.99 s | 10.3 → 11.0 s | 17 → 15 |
+  | macOS | cold | 16.91 → 17.01 s | 39.0 → 45.3 s | 10 → 52 |
+  | macOS | after leaf edit | 3.31 → 3.33 s | 7.7 → 9.2 s | 17 → 14 |
+  | Windows | cold | 37.69 → 33.97 s | 112.8 → 120.8 s | 16 → 98 |
+  | Windows | after leaf edit | 8.65 → 5.61 s | 16.6 → 19.1 s | 15 → 11 |
+
+  `worktrees` doesn't change (separate target dirs never shared a lock; its
+  waits are on the package cache). Locally (shared, noisy 16-core machine,
+  `-v` runs of the cold concurrent step): 122 rustc/build-script
+  invocations in both modes, i.e. no unit is built twice; wall 18–30 s fork
+  vs 44–63 s stock; CPU within noise.
+
+  Reading the numbers:
+  - "lock msgs" counts `Blocking waiting for file lock` lines, not time.
+    Stock prints a few, each for a whole other command; the fork prints one
+    per unit it waits for another process to finish (single-flight), each
+    as long as that one unit. No command waits on the build directory.
+    Most of stock's remaining messages, in both modes, are the package cache
+    lock at startup.
+  - CPU goes up 6–16 %: four commands now really run at once with `-jN`
+    each on a 3–4 core runner, so cores are oversubscribed (the CPU-time
+    inflation the research notes measured for 4 worktrees). No work is
+    duplicated. The `job-pool` deviation is what should take this back.
 - **Limits:**
   - Two processes that each use a unit the other has to rebuild still
     can't both finish without one of them letting go; the younger one fails
@@ -92,6 +120,13 @@ Status: adopted
     reuses it only because the `rerun-if` part is recomputed from the output.
     Scripts that print no `rerun-if` lines are fingerprinted by package
     contents and reuse works the same way.
+  - Doc units are only held shared (`cargo doc` serialises on the artifact
+    dir). Two `cargo doc`s with different `--target-dir`s but one
+    `build.build-dir` could write the same doc fingerprints at once, as with
+    upstream's fine-grain locking.
+  - A process that gives up on a crossed rebuild fails instead of starting
+    over; restarting its compilation after the other exits would turn the
+    error into stock's serialised behaviour.
 - **Revisit when:** the job pool lands (blocking waits here should release
   job slots; and a pool slot must never be awaited while holding a unit's
   exclusive lock, or the "builders never wait" premise breaks).
