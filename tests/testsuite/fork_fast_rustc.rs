@@ -350,7 +350,7 @@ fn rustc_info_is_not_shared_in_stock_mode() {
         .at("a")
         .file("src/main.rs", "fn main() {}")
         .build();
-    a.cargo("build").run();
+    a.cargo("build").env("CARGO_FORK_MODE", "stock").run();
     assert!(shared_cache_files().is_empty());
 
     let b = project()
@@ -358,6 +358,7 @@ fn rustc_info_is_not_shared_in_stock_mode() {
         .file("src/main.rs", "fn main() {}")
         .build();
     b.cargo("build")
+        .env("CARGO_FORK_MODE", "stock")
         .env("CARGO_LOG", "cargo::util::rustc=debug")
         .with_stderr_contains(MISS)
         .with_stderr_does_not_contain(SEEDED)
@@ -489,6 +490,7 @@ fn embed_metadata_is_off_when_rustc_cannot_do_it() {
 fn embed_metadata_in_stock_mode_is_not_used() {
     let p = lib_project();
     p.cargo("build -v")
+        .env("CARGO_FORK_MODE", "stock")
         .with_stderr_does_not_contain("[..]embed-metadata[..]")
         .run();
 }
@@ -523,7 +525,7 @@ fn embed_metadata_shrinks_rlibs_and_everything_still_works() {
     }
     // Stock first, to compare sizes.
     let stock = lib_project();
-    stock.cargo("build").run();
+    stock.cargo("build").env("CARGO_FORK_MODE", "stock").run();
     let stock_size = rlib_size(&stock, "bar");
 
     let p = lib_project();

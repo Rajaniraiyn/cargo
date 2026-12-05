@@ -146,6 +146,8 @@ fn rustc_info_cache_with_wrappers() {
 
         p.cargo("build")
             .env("CARGO_LOG", "cargo::util::rustc=debug")
+            // The fork's shared cache would answer for the changed wrapper.
+            .env("CARGO_FORK_DISABLE", "fast-rustc")
             .env(wrapper_env, &wrapper)
             .with_stderr_contains("[..]failed to read rustc info cache[..]")
             .with_stderr_contains(MISS)
@@ -155,6 +157,8 @@ fn rustc_info_cache_with_wrappers() {
             .run();
         p.cargo("build")
             .env("CARGO_LOG", "cargo::util::rustc=debug")
+            // The fork's shared cache would answer for the changed wrapper.
+            .env("CARGO_FORK_DISABLE", "fast-rustc")
             .env(wrapper_env, &wrapper)
             .with_stderr_contains("[..]reusing existing rustc info cache[..]")
             .with_stderr_contains(HIT)
@@ -168,6 +172,8 @@ fn rustc_info_cache_with_wrappers() {
 
         p.cargo("build")
             .env("CARGO_LOG", "cargo::util::rustc=debug")
+            // The fork's shared cache would answer for the changed wrapper.
+            .env("CARGO_FORK_DISABLE", "fast-rustc")
             .env(wrapper_env, &wrapper)
             .with_stderr_contains("[..]different compiler, creating new rustc info cache[..]")
             .with_stderr_contains(MISS)
@@ -177,6 +183,8 @@ fn rustc_info_cache_with_wrappers() {
             .run();
         p.cargo("build")
             .env("CARGO_LOG", "cargo::util::rustc=debug")
+            // The fork's shared cache would answer for the changed wrapper.
+            .env("CARGO_FORK_DISABLE", "fast-rustc")
             .env(wrapper_env, &wrapper)
             .with_stderr_contains("[..]reusing existing rustc info cache[..]")
             .with_stderr_contains(HIT)
