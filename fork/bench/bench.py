@@ -312,6 +312,7 @@ class Bench:
     jobs: int | None
     worktrees: int
     repeat_index: int = 0
+    through_proxy: bool = False
     work: Path = field(init=False)
     logs: Path = field(init=False)
 
@@ -331,6 +332,16 @@ class Bench:
             CARGO_TERM_COLOR="never",
             CARGO_TERM_PROGRESS_WHEN="never",
         )
+        if self.through_proxy:
+            # Like a user whose `rustc` on PATH is rustup's proxy: leave RUSTC
+            # and RUSTDOC unset so that Cargo finds the proxies (the default
+            # toolchain is the one `toolchain_bin` belongs to).
+            proxy = shutil.which("rustup")
+            if not proxy:
+                raise SystemExit("--through-proxy needs rustup on PATH")
+            for var in ("RUSTC", "RUSTDOC"):
+                del env[var]
+            env["PATH"] = f"{Path(proxy).parent}{os.pathsep}{os.environ['PATH']}"
         if self.jobs:
             env["CARGO_BUILD_JOBS"] = str(self.jobs)
         env.update(self.variant_env)
@@ -590,7 +601,8 @@ def cmd_run(args):
                     b = Bench(root=root, run_id=run_id, toolchain_bin=toolchain_bin, variant=label, cargo=cargo,
                               variant_env=variant_env.get(label, {}),
                               project=projects[pname], out=out, keep=args.keep, min_free_gb=args.min_free_gb,
-                              jobs=args.jobs, worktrees=args.worktrees, repeat_index=rep)
+                              jobs=args.jobs, worktrees=args.worktrees, repeat_index=rep,
+                              through_proxy=args.through_proxy)
                     for s in scenarios:
                         getattr(b, "run_" + s.replace("-", "_"))()
     print(f"results: {results}", file=sys.stderr)
@@ -687,6 +699,9 @@ def main():
     run.add_argument("--variant-env", action="append", default=[], metavar="LABEL:KEY=VALUE",
                      help="environment variable for one variant, e.g. fork-stock:CARGO_FORK_MODE=stock")
     run.add_argument("--toolchain-bin", help="directory with rustc/rustdoc/cargo-clippy (default: rustup's)")
+    run.add_argument("--through-proxy", action="store_true",
+                     help="leave RUSTC/RUSTDOC unset and put rustup's proxies first on PATH, so cargo "
+                          "pays (or, with the fork's fast-rustc, skips) the proxy cost on every rustc call")
     run.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=f"work and results directory ({DEFAULT_ROOT})")
     run.add_argument("--run-id", help="name for the results file (default: a timestamp)")
     run.add_argument("--repeat", type=int, default=1)

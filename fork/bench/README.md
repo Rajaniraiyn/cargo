@@ -15,6 +15,9 @@ Work, results and logs go to `~/.cache/cargo-fork-bench` (`--root`, or
 `CARGO_BENCH_ROOT`). Projects are pinned in `projects.toml`. Every cargo is run
 with the same rustc (`rustup which rustc`, or `--toolchain-bin`), with
 `CARGO_*`/`RUSTFLAGS` from your environment removed.
+`RUSTC` is passed explicitly, which bypasses the rustup proxy; `--through-proxy`
+leaves it unset and puts rustup's proxies first on `PATH`, like a user whose
+`rustc` is the proxy (needed to measure `fast-rustc`).
 
 ## Scenarios
 
