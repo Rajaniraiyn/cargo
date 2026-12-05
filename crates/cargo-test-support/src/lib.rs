@@ -1459,6 +1459,11 @@ pub trait TestEnvCommandExt: Sized {
             // don't particularly need. Tests that specifically need to check
             // the incremental behavior should turn this back on.
             .env("CARGO_INCREMENTAL", "0")
+            // This fork's deviations change command lines, caches and files
+            // that thousands of tests assert on, so the suite runs as stock
+            // Cargo. Tests of a deviation turn it on again with
+            // `.env("CARGO_FORK_MODE", "default")`.
+            .env("CARGO_FORK_MODE", "stock")
             // Don't read the system git config which is out of our control.
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("CI")
