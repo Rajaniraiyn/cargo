@@ -1,0 +1,28 @@
+# Projects the benchmark builds. Each is pinned so runs are comparable.
+#
+#   rev      the commit or tag every scenario starts from
+#   old_rev  an older revision with a different Cargo.lock, for branch switches
+#   leaf     a file whose crate nothing else in the workspace depends on
+#   core     a file in a crate most of the workspace depends on
+
+[ripgrep]  # small: ~40 crates
+repo = "https://github.com/BurntSushi/ripgrep"
+rev = "16.0.0"
+old_rev = "15.2.0"
+leaf = "crates/core/main.rs"
+core = "crates/matcher/src/lib.rs"
+install = "ripgrep@16.0.0"  # `cargo install` from crates.io
+
+[cargo]  # medium: ~300 crates, build scripts with C (libgit2, curl, sqlite)
+repo = "https://github.com/rust-lang/cargo"
+rev = "17f7fa48a1bc3040f13acd3dcc62f335db328c70"
+old_rev = "72c280dcb"
+leaf = "src/bin/cargo/main.rs"
+core = "crates/cargo-util/src/lib.rs"
+
+[nushell]  # large: ~600 crates
+repo = "https://github.com/nushell/nushell"
+rev = "0.117.0"
+old_rev = "0.116.0"
+leaf = "src/main.rs"
+core = "crates/nu-protocol/src/lib.rs"

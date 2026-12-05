@@ -1,0 +1,169 @@
+# Benchmarks for this fork: stock Cargo vs the fork's Cargo, sharded across
+# runners (one job per OS x project x scenario) and merged into one report.
+#
+# Both cargos run on the same runner in the same job, so they are compared on
+# the same hardware; shared runners are noisy, so read wall times as relative.
+# Bytes written, disk use and artifact identity do not depend on the runner.
+name: Fork benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: Projects from fork/bench/projects.toml (comma-separated)
+        default: ripgrep,cargo
+      scenarios:
+        description: Scenarios (comma-separated, or all)
+        default: all
+      os:
+        description: Runners (comma-separated)
+        default: ubuntu-latest,macos-latest,windows-latest
+      compare:
+        description: Build this ref's cargo and compare it with stock
+        type: boolean
+        default: true
+      repeat:
+        description: Repeats per scenario (medians are reported)
+        default: "1"
+      worktrees:
+        description: Worktrees in the worktree scenarios
+        default: "4"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      oses: ${{ steps.plan.outputs.oses }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: fork/bench
+      - id: plan
+        env:
+          PROJECTS: ${{ inputs.projects }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          OSES: ${{ inputs.os }}
+        run: |
+          python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          src = open("fork/bench/bench.py").read()
+          known = json.loads(re.search(r"^SCENARIOS = (\[.*\])", src, re.M).group(1).replace("'", '"'))
+          split = lambda v: [x.strip() for x in v.split(",") if x.strip()]
+          scenarios = known if os.environ["SCENARIOS"].strip() == "all" else split(os.environ["SCENARIOS"])
+          oses = split(os.environ["OSES"])
+          shards = [{"os": o, "project": p, "scenario": s}
+                    for o in oses for p in split(os.environ["PROJECTS"]) for s in scenarios]
+          print("shards=" + json.dumps(shards))
+          print("oses=" + json.dumps(oses))
+          EOF
+
+  build-fork:
+    needs: plan
+    if: inputs.compare
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.oses) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: fork-build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: fork-build-${{ runner.os }}-
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fork-cargo-${{ matrix.os }}
+          path: target/release/cargo${{ runner.os == 'Windows' && '.exe' || '' }}
+          retention-days: 7
+
+  bench:
+    needs: [plan, build-fork]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-fork.result != 'failure' }}
+    name: ${{ matrix.os }} / ${{ matrix.project }} / ${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      SHARD: ${{ matrix.os }}-${{ matrix.project }}-${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: fork/bench
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup component add clippy
+      - if: inputs.compare
+        uses: actions/download-artifact@v4
+        with:
+          name: fork-cargo-${{ matrix.os }}
+          path: ${{ runner.temp }}/fork
+      - name: Run
+        env:
+          ROOT: ${{ runner.temp }}/bench
+        run: |
+          args=(run -p "${{ matrix.project }}" -s "${{ matrix.scenario }}" --root "$ROOT" --run-id "$SHARD"
+                --repeat "${{ inputs.repeat }}" --worktrees "${{ inputs.worktrees }}" --min-free-gb 2)
+          if [[ "${{ inputs.compare }}" == true ]]; then
+            fork="$RUNNER_TEMP/fork/cargo${{ runner.os == 'Windows' && '.exe' || '' }}"
+            chmod +x "$fork"
+            args+=(--cargo "fork=$fork")
+          fi
+          python -I fork/bench/bench.py "${args[@]}"
+      - name: Check compiled output is identical
+        if: inputs.compare && matrix.scenario == 'identity'
+        run: |
+          cd "$RUNNER_TEMP/bench/results"
+          set +e
+          out=$(python -I "$GITHUB_WORKSPACE/fork/bench/bench.py" identity \
+            "$SHARD-${{ matrix.project }}-stock-manifest.json" "$SHARD-${{ matrix.project }}-fork-manifest.json")
+          status=$?
+          echo "$out"
+          printf '### Artifact identity: %s\n```\n%s\n```\n' "$SHARD" "$out" >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ env.SHARD }}
+          path: ${{ runner.temp }}/bench/results
+          retention-days: 30
+
+  report:
+    needs: bench
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: fork/bench
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-*
+          path: results
+          merge-multiple: true
+      - run: |
+          { echo "## Benchmarks (${{ github.ref_name }} @ ${GITHUB_SHA::9})"; echo;
+            python3 -I fork/bench/bench.py report --markdown results/*.jsonl; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-report
+          path: results
+          retention-days: 90

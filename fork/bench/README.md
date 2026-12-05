@@ -1,0 +1,70 @@
+# Benchmarks
+
+`bench.py` measures stock Cargo and this fork in the situations that cost
+people time and disk. It uses only Python 3.11+ and git, and runs on Linux,
+macOS and Windows.
+
+```sh
+python3 -I fork/bench/bench.py run -p ripgrep -s all
+python3 -I fork/bench/bench.py run -p ripgrep,cargo -s warm,worktrees --cargo fork=target/release/cargo
+python3 -I fork/bench/bench.py report ~/.cache/cargo-fork-bench/results/<run>.jsonl
+python3 -I fork/bench/bench.py identity <run>-ripgrep-stock-manifest.json <run>-ripgrep-fork-manifest.json
+```
+
+Work, results and logs go to `~/.cache/cargo-fork-bench` (`--root`, or
+`CARGO_BENCH_ROOT`). Projects are pinned in `projects.toml`. Every cargo is run
+with the same rustc (`rustup which rustc`, or `--toolchain-bin`), with
+`CARGO_*`/`RUSTFLAGS` from your environment removed.
+
+## Scenarios
+
+| Scenario | Steps |
+|---|---|
+| `identity` | Non-incremental `build --all-targets` at a fixed path with a fixed `CARGO_HOME`, then every artifact is hashed. `identity` compares two variants. |
+| `cold` | `fetch` and `build` with an empty `CARGO_HOME` and target dir |
+| `warm` | Build with an empty target dir, no-op build, edit and undo in a leaf crate and in a core crate, then `check`, `clippy` and `test --no-run` after the build |
+| `branch` | Build, switch to an older revision, switch back |
+| `concurrent` | `build`, `check`, `clippy` and `test --no-run` at the same time in one checkout, cold and after an edit |
+| `worktrees` | Build N worktrees one after another, then `check` all N at once after an edit |
+| `worktrees-parallel` | Build N fresh worktrees at the same time |
+| `install` | `cargo install` with an empty `CARGO_HOME`, then `--force` |
+
+## Metrics
+
+Each step runs in a fresh child process that accounts for every process the
+step starts:
+
+- wall time;
+- CPU time;
+- peak memory of the largest process;
+- **bytes written**;
+- disk used, per path:
+  - hardlinks are counted once;
+  - on btrfs, also the bytes shared by reflinks;
+- `Blocking waiting for file lock` messages, per command.
+
+Logs are kept in `results/<run>-logs/`.
+
+How bytes written are counted on each OS:
+
+| OS | Scope | How |
+|---|---|---|
+| Linux | the step's process tree | `/proc/self/io`, which includes reaped children. Counted when pages are dirtied, not at writeback. |
+| Windows | the step's job object | Includes pipe and console writes |
+| macOS | the whole machine's disks | macOS has no per-tree counter, so use an idle machine |
+
+Incremental builds are not byte-reproducible. Neither are builds in different
+directories, because absolute paths end up in artifacts. So output identity is
+only checked by the `identity` scenario, which avoids both.
+
+## In CI
+
+`.github/workflows/fork-bench.yml` (manual: **Actions → Fork benchmarks → Run
+workflow**) builds this ref's cargo per OS. It then runs one job per
+OS × project × scenario, each comparing stock and fork on the same runner,
+fails a shard if compiled output differs, and merges every shard into one
+report in the run summary.
+
+```sh
+gh workflow run fork-bench.yml -f projects=ripgrep -f os=ubuntu-latest
+```

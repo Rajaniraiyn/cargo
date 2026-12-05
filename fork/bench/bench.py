@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""Measure where Cargo spends time, CPU, memory, disk and SSD writes.
+
+Runs realistic scenarios (cold, warm edits, branch switches, worktrees,
+concurrent commands, installs) against one or more cargo binaries and writes
+one JSON line per step. Uses only the standard library; runs on Linux, macOS
+and Windows.
+
+    python3 -I fork/bench/bench.py run -p ripgrep -s cold,warm
+    python3 -I fork/bench/bench.py run -p cargo -s all --cargo fork=target/release/cargo
+    python3 -I fork/bench/bench.py report results/*.jsonl
+
+Each step runs in a fresh child process that accounts for every process it
+starts, so peak memory is per step. How bytes written are counted:
+
+    linux    the step's process tree (/proc/self/io includes reaped children),
+             counted when pages are dirtied, so independent of writeback timing
+    windows  the step's job object (all processes; includes pipe/console writes)
+    macos    the whole machine's block devices (macOS has no per-tree counter);
+             use on an otherwise idle machine
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import statistics
+import subprocess
+import sys
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_ROOT = Path(os.environ.get("CARGO_BENCH_ROOT", Path.home() / ".cache" / "cargo-fork-bench"))
+EDIT_MARKER = "\n// cargo-fork-bench edit\n"
+LOCK_WAIT = "Blocking waiting for file lock"
+SCENARIOS = ["identity", "cold", "warm", "branch", "concurrent", "worktrees", "worktrees-parallel", "install"]
+EXE = ".exe" if sys.platform == "win32" else ""
+
+
+# --- accounting (runs inside the step child) -----------------------------------
+
+class Accounting:
+    """CPU, peak memory and I/O of every process started after `start()`."""
+
+    write_scope = "none"
+
+    def start(self): ...
+
+    def finish(self) -> dict:
+        return {}
+
+
+class UnixAccounting(Accounting):
+    def start(self):
+        self.io0 = self.read_io()
+
+    def finish(self):
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        res = {"user_s": ru.ru_utime, "sys_s": ru.ru_stime,
+               # ru_maxrss is KiB on Linux, bytes on macOS
+               "maxrss_bytes": ru.ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
+        io1 = self.read_io()
+        for k in ("write_bytes", "cancelled_write_bytes", "read_bytes"):
+            if k in io1 and k in self.io0:
+                res[k] = io1[k] - self.io0[k]
+        return res
+
+
+class LinuxAccounting(UnixAccounting):
+    write_scope = "process-tree"
+
+    @staticmethod
+    def read_io():
+        text = Path("/proc/self/io").read_text()
+        return {k: int(v) for k, v in (line.split(": ") for line in text.splitlines())}
+
+
+class MacAccounting(UnixAccounting):
+    write_scope = "device"
+
+    @staticmethod
+    def read_io():
+        out = subprocess.run(["ioreg", "-c", "IOBlockStorageDriver", "-r", "-w0", "-d1"],
+                             text=True, capture_output=True).stdout
+        return {"write_bytes": sum(map(int, re.findall(r'"Bytes \(Write\)"=(\d+)', out))),
+                "read_bytes": sum(map(int, re.findall(r'"Bytes \(Read\)"=(\d+)', out)))}
+
+
+class WindowsAccounting(Accounting):
+    """Put this process in a job object; every process it starts joins the job."""
+
+    write_scope = "job-object"
+
+    def start(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ct, self.wt = ctypes, wintypes
+        k32 = self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.job = k32.CreateJobObjectW(None, None)
+        if not self.job or not k32.AssignProcessToJobObject(self.job, k32.GetCurrentProcess()):
+            raise OSError(ctypes.get_last_error(), "could not create or join a job object")
+
+    def finish(self):
+        ct, wt = self.ct, self.wt
+
+        class IoCounters(ct.Structure):
+            _fields_ = [(n, ct.c_ulonglong) for n in ("ReadOps", "WriteOps", "OtherOps",
+                                                      "ReadBytes", "WriteBytes", "OtherBytes")]
+
+        class BasicAccounting(ct.Structure):
+            _fields_ = [("TotalUserTime", ct.c_longlong), ("TotalKernelTime", ct.c_longlong),
+                        ("ThisPeriodUser", ct.c_longlong), ("ThisPeriodKernel", ct.c_longlong),
+                        ("PageFaults", wt.DWORD), ("TotalProcesses", wt.DWORD),
+                        ("ActiveProcesses", wt.DWORD), ("Terminated", wt.DWORD)]
+
+        class BasicAndIo(ct.Structure):
+            _fields_ = [("Basic", BasicAccounting), ("Io", IoCounters)]
+
+        class BasicLimit(ct.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ct.c_longlong), ("PerJobUserTimeLimit", ct.c_longlong),
+                        ("LimitFlags", wt.DWORD), ("MinWs", ct.c_size_t), ("MaxWs", ct.c_size_t),
+                        ("ActiveProcessLimit", wt.DWORD), ("Affinity", ct.c_size_t),
+                        ("PriorityClass", wt.DWORD), ("SchedulingClass", wt.DWORD)]
+
+        class ExtendedLimit(ct.Structure):
+            _fields_ = [("Basic", BasicLimit), ("Io", IoCounters), ("ProcessMemoryLimit", ct.c_size_t),
+                        ("JobMemoryLimit", ct.c_size_t), ("PeakProcessMemoryUsed", ct.c_size_t),
+                        ("PeakJobMemoryUsed", ct.c_size_t)]
+
+        query = self.k32.QueryInformationJobObject
+        query.argtypes = [wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD, ct.c_void_p]
+        acct, ext = BasicAndIo(), ExtendedLimit()
+        query(self.job, 8, ct.byref(acct), ct.sizeof(acct), None)  # JobObjectBasicAndIoAccountingInformation
+        query(self.job, 9, ct.byref(ext), ct.sizeof(ext), None)  # JobObjectExtendedLimitInformation
+        return {"user_s": acct.Basic.TotalUserTime / 1e7, "sys_s": acct.Basic.TotalKernelTime / 1e7,
+                # peak commit of the largest process, the closest Windows has to peak RSS
+                "maxrss_bytes": ext.PeakProcessMemoryUsed,
+                "write_bytes": acct.Io.WriteBytes, "read_bytes": acct.Io.ReadBytes}
+
+
+def accounting() -> Accounting:
+    if sys.platform.startswith("linux"):
+        return LinuxAccounting()
+    if sys.platform == "darwin":
+        return MacAccounting()
+    if sys.platform == "win32":
+        return WindowsAccounting()
+    return Accounting()
+
+
+def exec_step(spec: dict) -> dict:
+    """Run the commands of one step at the same time and account for all of them."""
+    acct = accounting()
+    acct.start()
+    start = time.perf_counter()
+    procs = []
+    for cmd in spec["cmds"]:
+        log = open(cmd["log"], "w")
+        procs.append((cmd, subprocess.Popen(cmd["argv"], cwd=cmd["cwd"], stdout=log, stderr=subprocess.STDOUT), log))
+    ends: dict[int, float] = {}
+    while len(ends) < len(procs):
+        for i, (_, p, log) in enumerate(procs):
+            if i not in ends and p.poll() is not None:
+                ends[i] = time.perf_counter() - start
+                log.close()
+        time.sleep(0.005)
+    wall = time.perf_counter() - start
+    usage = acct.finish()
+    cmds = []
+    for i, (cmd, p, _) in enumerate(procs):
+        out = Path(cmd["log"]).read_text(errors="replace")
+        cmds.append({"label": cmd["label"], "exit": p.returncode, "wall_s": round(ends[i], 3),
+                     "lock_waits": out.count(LOCK_WAIT)})
+    rounded = {k: round(v, 3) if isinstance(v, float) else v for k, v in usage.items()}
+    return {"wall_s": round(wall, 3), **rounded, "write_scope": acct.write_scope, "cmds": cmds}
+
+
+# --- filesystem ----------------------------------------------------------------
+
+def disk_usage(paths: list[Path]) -> dict:
+    """Allocated bytes per path; a hardlinked file counts once across all paths."""
+    seen: set[tuple[int, int]] = set()
+    usage = {}
+    for root in (p for p in paths if p.exists()):
+        total = 0
+        for dirpath, dirnames, filenames in os.walk(root):
+            for name in filenames + dirnames:
+                try:
+                    st = os.lstat(os.path.join(dirpath, name))
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode) and name in dirnames:
+                    continue  # directories are walked; count only files and links
+                key = (st.st_dev, st.st_ino)
+                if st.st_ino and key in seen:
+                    continue
+                seen.add(key)
+                total += st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
+        usage[str(root)] = total
+    usage["total"] = sum(usage.values())
+    existing = [str(p) for p in paths if p.exists()]
+    if existing and shutil.which("btrfs") and fs_type(Path(existing[0])) == "btrfs":
+        # Reflinked extents are counted once per file above; btrfs knows what is shared.
+        r = subprocess.run(["btrfs", "filesystem", "du", "-s", "--raw", *existing], text=True, capture_output=True)
+        if r.returncode == 0:
+            rows = [l.split() for l in r.stdout.strip().splitlines()[1:]]
+            usage["btrfs_exclusive"] = sum(int(row[1]) for row in rows)
+            usage["btrfs_shared"] = sum(int(row[2]) for row in rows if row[2] != "-")
+    return usage
+
+
+def fs_type(path: Path) -> str:
+    path = path.resolve()
+    if sys.platform == "win32":
+        import ctypes
+        vol, name = ctypes.create_unicode_buffer(260), ctypes.create_unicode_buffer(260)
+        k32 = ctypes.windll.kernel32
+        if k32.GetVolumePathNameW(str(path), vol, 260) and \
+                k32.GetVolumeInformationW(vol, None, 0, None, None, None, name, 260):
+            return name.value
+        return "unknown"
+    if shutil.which("findmnt"):
+        r = subprocess.run(["findmnt", "-no", "FSTYPE", "-T", str(path)], text=True, capture_output=True)
+        if r.stdout.strip():
+            return r.stdout.strip()
+    # macOS / BSD: the longest mount point containing the path, from `mount`.
+    best, kind = "", "unknown"
+    for line in subprocess.run(["mount"], text=True, capture_output=True).stdout.splitlines():
+        m = re.match(r".+? on (.+?) \((\w+)", line)
+        if m and (str(path) + "/").startswith(m.group(1).rstrip("/") + "/") and len(m.group(1)) > len(best):
+            best, kind = m.group(1), m.group(2)
+    return kind
+
+
+def artifact_manifest(target: Path) -> dict[str, str]:
+    """Hash every compiled artifact so builds by different cargos can be compared."""
+    keep = {".rlib", ".rmeta", ".so", ".dylib", ".dll", ".a", ".lib", ".exe", ".wasm", ".pdb"}
+    manifest = {}
+    for p in sorted(target.rglob("*")):
+        rel = p.relative_to(target)
+        if not p.is_file() or p.is_symlink() or {"incremental", ".fingerprint"} & set(rel.parts):
+            continue
+        if p.suffix in keep or (p.suffix == "" and os.access(p, os.X_OK)):
+            manifest[rel.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return manifest
+
+
+def rmtree(path: Path):
+    def make_writable(func, p, _):
+        os.chmod(p, stat.S_IWRITE)  # git marks pack files read-only on Windows
+        func(p)
+    shutil.rmtree(path, onexc=make_writable)
+
+
+# --- harness -------------------------------------------------------------------
+
+def sh(*argv, cwd=None, env=None) -> str:
+    r = subprocess.run([str(a) for a in argv], cwd=cwd, env=env, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        raise SystemExit(f"command failed ({r.returncode}): {' '.join(map(str, argv))}\n{r.stdout[-4000:]}")
+    return r.stdout
+
+
+def find_toolchain_bin(arg: str | None) -> Path:
+    if arg:
+        return Path(arg).resolve()
+    if shutil.which("rustup"):
+        return Path(sh("rustup", "which", "rustc").strip()).parent
+    rustc = shutil.which("rustc")
+    if not rustc:
+        raise SystemExit("no rustc found; pass --toolchain-bin")
+    return Path(rustc).resolve().parent
+
+
+@dataclass
+class Project:
+    name: str
+    repo: str
+    rev: str
+    old_rev: str
+    leaf: str
+    core: str
+    install: str | None = None
+
+
+@dataclass
+class Bench:
+    root: Path
+    run_id: str
+    toolchain_bin: Path
+    variant: str
+    cargo: Path
+    project: Project
+    out: object
+    keep: bool
+    min_free_gb: float
+    jobs: int | None
+    worktrees: int
+    repeat_index: int = 0
+    work: Path = field(init=False)
+    logs: Path = field(init=False)
+
+    def __post_init__(self):
+        self.work = self.root / "work" / self.run_id
+        self.logs = self.root / "results" / f"{self.run_id}-logs"
+
+    # environment ------------------------------------------------------------
+    def env(self, cargo_home: Path) -> dict[str, str]:
+        drop = ("CARGO", "RUSTC", "RUSTDOC", "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTUP_TOOLCHAIN", "MISE_")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(drop)}
+        env.update(
+            CARGO_HOME=str(cargo_home),
+            RUSTC=str(self.toolchain_bin / f"rustc{EXE}"),
+            RUSTDOC=str(self.toolchain_bin / f"rustdoc{EXE}"),
+            PATH=f"{self.toolchain_bin}{os.pathsep}{os.environ['PATH']}",
+            CARGO_TERM_COLOR="never",
+            CARGO_TERM_PROGRESS_WHEN="never",
+        )
+        if self.jobs:
+            env["CARGO_BUILD_JOBS"] = str(self.jobs)
+        return env
+
+    def warm_home(self) -> Path:
+        """A CARGO_HOME whose registry is fetched before measuring (shared across runs)."""
+        home = self.root / "homes" / self.variant
+        home.mkdir(parents=True, exist_ok=True)
+        return home
+
+    # checkouts --------------------------------------------------------------
+    def mirror(self) -> Path:
+        m = self.root / "mirrors" / f"{self.project.name}.git"
+        if not m.exists():
+            print(f"  mirroring {self.project.repo}", file=sys.stderr)
+            sh("git", "clone", "-q", "--bare", self.project.repo, m)
+        return m
+
+    def checkout(self, dest: Path, rev: str | None = None) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        sh("git", "clone", "-q", "--shared", "--no-checkout", self.mirror(), dest)
+        sh("git", "-C", dest, "checkout", "-q", "--detach", rev or self.project.rev)
+        return dest
+
+    def prefetch(self, checkout: Path, home: Path):
+        sh(self.cargo, "fetch", cwd=checkout, env=self.env(home))
+
+    # measurement ------------------------------------------------------------
+    def cargo_cmd(self, scenario: str, label: str, args: list[str], cwd: Path) -> dict:
+        logdir = self.logs / f"{self.project.name}-{self.variant}-{scenario}-{self.repeat_index}"
+        logdir.mkdir(parents=True, exist_ok=True)
+        return {"label": label, "argv": [str(self.cargo), *args], "cwd": str(cwd), "log": str(logdir / f"{label}.log")}
+
+    def step(self, scenario: str, step: str, cmds: list[dict], home: Path, disk: list[Path] = ()):
+        free = shutil.disk_usage(self.work).free / 2**30
+        if free < self.min_free_gb:
+            raise SystemExit(f"only {free:.1f} GiB free under {self.work}; stopping (see --min-free-gb)")
+        r = subprocess.run([sys.executable, "-I", __file__, "_exec", json.dumps({"cmds": cmds})],
+                           env=self.env(home), text=True, capture_output=True)
+        if r.returncode != 0:
+            raise SystemExit(f"step runner failed: {r.stderr}")
+        res = json.loads(r.stdout)
+        rec = {"type": "step", "project": self.project.name, "variant": self.variant, "os": sys.platform,
+               "scenario": scenario, "step": step, "repeat": self.repeat_index, **res,
+               "disk": disk_usage(list(disk)) if disk else None}
+        self.out.write(json.dumps(rec) + "\n")
+        self.out.flush()
+        failed = [c for c in res["cmds"] if c["exit"] != 0]
+        written = (res.get("write_bytes") or 0) / 2**20
+        cpu = res.get("user_s", 0) + res.get("sys_s", 0)
+        print(f"  {scenario:<18} {step:<26} {res['wall_s']:>8.2f}s  cpu {cpu:>8.1f}s"
+              f"  rss {res.get('maxrss_bytes', 0) / 2**20:>6.0f}M  written {written:>8.0f}M"
+              f"{'  FAILED ' + ','.join(c['label'] for c in failed) if failed else ''}", file=sys.stderr)
+        for c in failed:
+            log = next(x["log"] for x in cmds if x["label"] == c["label"])
+            print(Path(log).read_text(errors="replace")[-3000:], file=sys.stderr)
+        return rec
+
+    def cleanup(self, path: Path):
+        if not self.keep and path.exists():
+            rmtree(path)
+
+    # scenarios --------------------------------------------------------------
+    def scenario_dir(self, name: str) -> Path:
+        d = self.work / f"{self.project.name}-{self.variant}-{name}-{self.repeat_index}"
+        if d.exists():
+            rmtree(d)
+        d.mkdir(parents=True)
+        return d
+
+    def edit(self, checkout: Path, rel: str) -> bytes:
+        f = checkout / rel
+        original = f.read_bytes()
+        f.write_bytes(original + EDIT_MARKER.encode())
+        return original
+
+    def run_cold(self):
+        d = self.scenario_dir("cold")
+        home = d / "cargo-home"
+        src = self.checkout(d / "src")
+        self.step("cold", "fetch", [self.cargo_cmd("cold", "fetch", ["fetch"], src)], home, [home])
+        self.step("cold", "build", [self.cargo_cmd("cold", "build", ["build", "--offline"], src)], home,
+                  [src / "target", home])
+        self.cleanup(d)
+
+    def run_warm(self):
+        d = self.scenario_dir("warm")
+        home = self.warm_home()
+        src = self.checkout(d / "src")
+        self.prefetch(src, home)
+        tgt = src / "target"
+        cmd = lambda label, *args: [self.cargo_cmd("warm", label, list(args), src)]
+        self.step("warm", "build (empty target)", cmd("build", "build"), home, [tgt])
+        self.step("warm", "no-op build", cmd("noop", "build"), home)
+        for kind in ("leaf", "core"):
+            original = self.edit(src, getattr(self.project, kind))
+            self.step("warm", f"edit {kind}", cmd(f"edit-{kind}", "build"), home)
+            (src / getattr(self.project, kind)).write_bytes(original)
+            self.step("warm", f"undo {kind} edit", cmd(f"undo-{kind}", "build"), home)
+        self.step("warm", "check after build", cmd("check", "check"), home)
+        self.step("warm", "clippy after build", cmd("clippy", "clippy"), home)
+        self.step("warm", "test --no-run", cmd("test", "test", "--no-run"), home, [tgt])
+        self.cleanup(d)
+
+    def run_identity(self):
+        """Build without incremental (whose output is not reproducible) and hash every artifact.
+
+        Compare the manifests of two variants to check that a change keeps compiled output identical.
+        Absolute paths end up in artifacts (debuginfo, registry source paths), so every variant
+        builds at the same checkout path with the same CARGO_HOME.
+        """
+        d = self.work / f"{self.project.name}-identity"
+        if d.exists():
+            rmtree(d)
+        home = self.root / "homes" / "identity"
+        home.mkdir(parents=True, exist_ok=True)
+        src = self.checkout(d / "src")
+        self.prefetch(src, home)
+        self.step("identity", "build --all-targets", [self.cargo_cmd(
+            "identity", "build", ["build", "--all-targets", "--config", "build.incremental=false"], src)], home)
+        manifest = artifact_manifest(src / "target")
+        path = self.root / "results" / f"{self.run_id}-{self.project.name}-{self.variant}-manifest.json"
+        path.write_text(json.dumps(manifest, indent=1))
+        rmtree(d)  # the next variant needs this exact path
+
+    def run_branch(self):
+        d = self.scenario_dir("branch")
+        home = self.warm_home()
+        src = self.checkout(d / "src")
+        for rev in (self.project.old_rev, self.project.rev):
+            sh("git", "-C", src, "checkout", "-q", "--detach", rev)
+            self.prefetch(src, home)
+        cmd = lambda label: [self.cargo_cmd("branch", label, ["build"], src)]
+        self.step("branch", "build", cmd("build"), home)
+        sh("git", "-C", src, "checkout", "-q", "--detach", self.project.old_rev)
+        self.step("branch", "switch to old rev", cmd("switch-old"), home)
+        sh("git", "-C", src, "checkout", "-q", "--detach", self.project.rev)
+        self.step("branch", "switch back", cmd("switch-back"), home, [src / "target"])
+        self.cleanup(d)
+
+    def run_concurrent(self):
+        d = self.scenario_dir("concurrent")
+        home = self.warm_home()
+        src = self.checkout(d / "src")
+        self.prefetch(src, home)
+
+        def all_at_once(tag):
+            return [self.cargo_cmd("concurrent", f"{tag}-{name}", args, src) for name, args in
+                    (("build", ["build"]), ("check", ["check"]), ("clippy", ["clippy"]),
+                     ("test", ["test", "--no-run"]))]
+
+        self.step("concurrent", "build+check+clippy+test", all_at_once("cold"), home, [src / "target"])
+        self.edit(src, self.project.leaf)
+        self.step("concurrent", "same, after leaf edit", all_at_once("edit"), home)
+        self.cleanup(d)
+
+    def worktree_set(self, d: Path) -> list[Path]:
+        primary = self.checkout(d / "wt0")
+        trees = [primary]
+        for i in range(1, self.worktrees):
+            wt = d / f"wt{i}"
+            sh("git", "-C", primary, "worktree", "add", "-q", "--detach", wt, self.project.rev)
+            trees.append(wt)
+        return trees
+
+    def run_worktrees(self):
+        d = self.scenario_dir("worktrees")
+        home = self.warm_home()
+        trees = self.worktree_set(d)
+        self.prefetch(trees[0], home)
+        targets = [t / "target" for t in trees]
+        for i, wt in enumerate(trees):
+            self.step("worktrees", f"build worktree {i + 1}/{len(trees)}",
+                      [self.cargo_cmd("worktrees", f"build-wt{i}", ["build"], wt)], home, targets)
+        for wt in trees:
+            self.edit(wt, self.project.leaf)
+        self.step("worktrees", f"check {len(trees)} at once after edit",
+                  [self.cargo_cmd("worktrees", f"check-wt{i}", ["check"], wt) for i, wt in enumerate(trees)],
+                  home, targets)
+        self.cleanup(d)
+
+    def run_worktrees_parallel(self):
+        d = self.scenario_dir("worktrees-parallel")
+        home = self.warm_home()
+        trees = self.worktree_set(d)
+        self.prefetch(trees[0], home)
+        self.step("worktrees-parallel", f"build {len(trees)} at once",
+                  [self.cargo_cmd("worktrees-parallel", f"build-wt{i}", ["build"], wt) for i, wt in enumerate(trees)],
+                  home, [t / "target" for t in trees])
+        self.cleanup(d)
+
+    def run_install(self):
+        if not self.project.install:
+            print(f"  install: no `install` crate configured for {self.project.name}; skipping", file=sys.stderr)
+            return
+        d = self.scenario_dir("install")
+        home, prefix = d / "cargo-home", d / "prefix"
+        args = ["install", "--locked", "--root", str(prefix), self.project.install]
+        self.step("install", "cold install", [self.cargo_cmd("install", "install", args, d)], home, [home, prefix])
+        self.step("install", "reinstall (--force)", [self.cargo_cmd("install", "reinstall", [*args, "--force"], d)],
+                  home, [home, prefix])
+        self.cleanup(d)
+
+
+def load_projects() -> dict[str, Project]:
+    data = tomllib.loads((HERE / "projects.toml").read_text())
+    return {name: Project(name=name, **cfg) for name, cfg in data.items()}
+
+
+def environment_record(toolchain_bin: Path, variants: dict[str, Path], root: Path) -> dict:
+    cpu = platform.processor()
+    if Path("/proc/cpuinfo").exists():
+        cpu = next((l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
+                    if l.startswith("model name")), cpu)
+    elif sys.platform == "darwin":
+        cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, capture_output=True).stdout.strip()
+    return {
+        "type": "env", "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "os": sys.platform,
+        "platform": platform.platform(), "cpu": cpu, "cpus": os.cpu_count(),
+        "runner": os.environ.get("RUNNER_NAME"), "fs": fs_type(root),
+        "rustc": sh(toolchain_bin / f"rustc{EXE}", "-vV").strip(),
+        "cargo": {k: sh(v, "-V").strip() for k, v in variants.items()},
+    }
+
+
+def cmd_run(args):
+    projects = load_projects()
+    root = args.root.resolve()
+    toolchain_bin = find_toolchain_bin(args.toolchain_bin)
+    variants = {"stock": toolchain_bin / f"cargo{EXE}"}
+    for v in args.cargo:
+        label, _, path = v.partition("=")
+        variants[label] = Path(path).resolve()
+    scenarios = SCENARIOS if args.scenarios == "all" else args.scenarios.split(",")
+    unknown = set(scenarios) - set(SCENARIOS)
+    if unknown:
+        raise SystemExit(f"unknown scenarios: {', '.join(sorted(unknown))} (have: {', '.join(SCENARIOS)})")
+    run_id = args.run_id or time.strftime("%Y%m%d-%H%M%S")
+    (root / "results").mkdir(parents=True, exist_ok=True)
+    (root / "work" / run_id).mkdir(parents=True, exist_ok=True)
+    results = root / "results" / f"{run_id}.jsonl"
+    with results.open("w") as out:
+        out.write(json.dumps(environment_record(toolchain_bin, variants, root)) + "\n")
+        for pname in args.projects.split(","):
+            for rep in range(args.repeat):
+                for label, cargo in variants.items():  # interleave variants so drift hits both
+                    print(f"{pname} / {label} (repeat {rep + 1}/{args.repeat})", file=sys.stderr)
+                    b = Bench(root=root, run_id=run_id, toolchain_bin=toolchain_bin, variant=label, cargo=cargo,
+                              project=projects[pname], out=out, keep=args.keep, min_free_gb=args.min_free_gb,
+                              jobs=args.jobs, worktrees=args.worktrees, repeat_index=rep)
+                    for s in scenarios:
+                        getattr(b, "run_" + s.replace("-", "_"))()
+    print(f"results: {results}", file=sys.stderr)
+
+
+def cmd_report(args):
+    steps: dict[tuple, dict[str, list[dict]]] = {}
+    variants: list[str] = []
+    for path in args.results:
+        for line in Path(path).read_text().splitlines():
+            rec = json.loads(line)
+            if rec["type"] != "step":
+                continue
+            key = (rec.get("os", "?"), rec["project"], rec["scenario"], rec["step"])
+            steps.setdefault(key, {}).setdefault(rec["variant"], []).append(rec)
+            if rec["variant"] not in variants:
+                variants.append(rec["variant"])
+
+    def med(recs, f):
+        vals = [v for v in map(f, recs) if v is not None]
+        return statistics.median(vals) if vals else None
+
+    def size(n):
+        return "-" if n is None else f"{n / 2**30:.2f}G" if n >= 2**30 else f"{n / 2**20:.0f}M"
+
+    def secs(n):
+        return "-" if n is None else f"{n:.2f}s"
+
+    md = args.markdown
+    cols = ["wall", "cpu", "peak mem", "written", "disk", "lock waits"]
+    header = ["os", "project", "scenario", "step"] + [f"{v} {c}" for v in variants for c in cols]
+    rows = []
+    for (os_, proj, scen, step), by_variant in steps.items():
+        row = [os_, proj, scen, step]
+        for v in variants:
+            recs = by_variant.get(v)
+            if not recs:
+                row += ["-"] * len(cols)
+                continue
+            failed = any(c["exit"] for r in recs for c in r["cmds"])
+            row += [secs(med(recs, lambda r: r["wall_s"])) + (" FAILED" if failed else ""),
+                    secs(med(recs, lambda r: r.get("user_s", 0) + r.get("sys_s", 0))),
+                    size(med(recs, lambda r: r.get("maxrss_bytes"))),
+                    size(med(recs, lambda r: r.get("write_bytes"))),
+                    size(med(recs, lambda r: (r["disk"] or {}).get("total"))),
+                    str(max(sum(c["lock_waits"] for c in r["cmds"]) for r in recs))]
+        rows.append(row)
+    if md:
+        print("| " + " | ".join(header) + " |")
+        print("|" + "---|" * len(header))
+        for row in rows:
+            print("| " + " | ".join(row) + " |")
+        return
+    widths = [max(len(str(x)) for x in col) for col in zip(header, *rows)]
+    for row in [header, ["-" * w for w in widths], *rows]:
+        print("  ".join(str(x).ljust(w) if i < 4 else str(x).rjust(w) for i, (x, w) in enumerate(zip(row, widths))))
+
+
+def cmd_identity(args):
+    """Compare artifact manifests from the `identity` scenario; exit 1 if any artifact differs."""
+    a, b = (json.loads(Path(m).read_text()) for m in (args.a, args.b))
+    only_a, only_b = sorted(a.keys() - b.keys()), sorted(b.keys() - a.keys())
+    differ = sorted(k for k in a.keys() & b.keys() if a[k] != b[k])
+    same = len(a.keys() & b.keys()) - len(differ)
+    print(f"{same} identical, {len(differ)} differ, {len(only_a)} only in {Path(args.a).name}, "
+          f"{len(only_b)} only in {Path(args.b).name}")
+    for title, items in (("differ", differ), ("only in first", only_a), ("only in second", only_b)):
+        for k in items[:50]:
+            print(f"  {title}: {k}")
+    sys.exit(1 if differ or only_a or only_b else 0)
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "_exec":
+        print(json.dumps(exec_step(json.loads(sys.argv[2]))))
+        return
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run", help="run scenarios")
+    run.add_argument("-p", "--projects", default="ripgrep", help="comma-separated names from projects.toml")
+    run.add_argument("-s", "--scenarios", default="cold,warm", help=f"comma-separated, or all: {','.join(SCENARIOS)}")
+    run.add_argument("--cargo", action="append", default=[], metavar="LABEL=PATH",
+                     help="extra cargo binary to compare against the toolchain's (repeatable)")
+    run.add_argument("--toolchain-bin", help="directory with rustc/rustdoc/cargo-clippy (default: rustup's)")
+    run.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=f"work and results directory ({DEFAULT_ROOT})")
+    run.add_argument("--run-id", help="name for the results file (default: a timestamp)")
+    run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--worktrees", type=int, default=4, help="worktree count for the worktree scenarios")
+    run.add_argument("--jobs", type=int, help="CARGO_BUILD_JOBS (default: cargo's)")
+    run.add_argument("--keep", action="store_true", help="keep checkouts and targets after each scenario")
+    run.add_argument("--min-free-gb", type=float, default=8.0, help="stop before a step when free space is lower")
+    run.set_defaults(func=cmd_run)
+    rep = sub.add_parser("report", help="summarize results files (medians across repeats)")
+    rep.add_argument("results", nargs="+")
+    rep.add_argument("--markdown", action="store_true", help="print a Markdown table")
+    rep.set_defaults(func=cmd_report)
+    ident = sub.add_parser("identity", help="compare two artifact manifests from the identity scenario")
+    ident.add_argument("a")
+    ident.add_argument("b")
+    ident.set_defaults(func=cmd_identity)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
