@@ -11,8 +11,29 @@ use std::path::Path;
 
 use crate::prelude::*;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{Project, basic_manifest, fork_stock_mode, project, str};
+use cargo_test_support::{Project, basic_manifest, fork_stock_mode, project, snapbox, str};
 use filetime::FileTime;
+
+/// Expected output of a `cargo package` that verifies the same contents a
+/// second time.
+///
+/// Stock Cargo re-extracts the package, which gives every file a new mtime,
+/// so the verification compiles again. With content freshness the extracted
+/// files are identical to the ones the earlier verification compiled, and the
+/// verification reuses that build (the build dir is shared for exactly this):
+/// the `[COMPILING] .. target/package/..` lines go away.
+pub fn reverified(expected: impl IntoData) -> snapbox::Data {
+    let expected = expected.into_data();
+    if fork_stock_mode() {
+        return expected;
+    }
+    let text = expected.render().expect("text snapshot");
+    let kept: Vec<&str> = text
+        .split_inclusive('\n')
+        .filter(|line| !(line.starts_with("[COMPILING]") && line.contains("/target/package/")))
+        .collect();
+    snapbox::Data::text(kept.concat())
+}
 
 /// A binary `foo` that prints `core::value()`, with `core` a path dependency.
 fn bin_with_core() -> Project {
