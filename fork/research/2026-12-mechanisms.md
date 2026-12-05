@@ -214,5 +214,77 @@ Each preset has to:
   `debug_assertions` / `overflow-checks` only if those are tied to the profile;
 - be reported by `cargo -V` / `explain`.
 
-The upstream-proposals sweep (stalled/rejected PRs, rustc flag table, preset
-safety) is still running and will be added here.
+### Preset design rules
+
+The rules below come from the upstream sweep, checked against the code.
+
+1. **A preset is a profile layer.** It sits between Cargo's built-in defaults and
+   the user's `[profile]`; anything the user sets explicitly wins. Its effects go
+   only into `Profile` fields hashed by `comparable()`
+   (`src/workspace/profiles.rs:812-827`), so preset-on and preset-off artifacts
+   coexist and are cached separately.
+   - **Never use RUSTFLAGS.** They aren't in the metadata hash (#10839), and
+     setting opt-level through RUSTFLAGS silently turns `debug_assertions` off
+     (#14033).
+2. **With no preset, `-C metadata` and `-C extra-filename` must equal stock
+   Cargo's** for the same toolchain channel. The fork's own keys (content hashes,
+   rustflags) go into the unit directory name only.
+   - Upstream's dev default is `debug = line-tables-only` **on nightly only**
+     (#17518, #17797; revert asked in #17788). "No preset" must follow that
+     channel dependence.
+3. **Use host/target deferral** like `DebugInfo::Deferred`, so presets don't build
+   shared dependencies twice.
+4. **Nightly-flag presets require explicit permission**
+   (`allow-unstable-rustc-flags`). When used, scope bootstrap per crate with
+   `RUSTC_BOOTSTRAP=<crate_name>` on the rustc command, never in build-script
+   environments (proc-macro2/anyhow probes flip), and include it in the
+   fingerprint.
+5. **Show the active preset** in the `Finished` line. Don't apply presets to
+   `install`, the publish verify step or `--release` unless the preset targets
+   them.
+
+| Preset | Contents | Risk tier |
+|---|---|---|
+| `lean-deps` | Dependencies `debug = line-tables-only` (or none); `split-debuginfo = unpacked` on Linux | A: debugging only |
+| `ci` | `incremental = false`; dependency debuginfo none; strip debuginfo from test binaries | A |
+| `fast-deps` | Dependencies `opt-level = 1` plus `build-override` opt-level 0 so proc macros stay fast; assertions and overflow checks unchanged | B: UB/timing-sensitive code can differ |
+| `hint-unused` | `hint-mostly-unused` for a curated list (windows, aws-sdk-*) | B, nightly |
+| `portable-paths` | `trim-paths` | B: `file!()`, panics, debugger lookup |
+| `cranelift-local` | Cranelift for workspace members, with a deny-list and LLVM fallback for SIMD/asm | C: can trap at runtime |
+| `unify` | Workspace feature unification | C: mutually exclusive features break |
+
+Never offer `fmt-debug`, `location-detail` or `share-generics` as speed presets
+(they change behaviour or break linking).
+
+## Stalled or rejected upstream proposals worth carrying
+
+Cost codes:
+- **C**: touches Cargo only.
+- **N**: needs nightly rustc.
+- **R**: needs a rustc patch.
+
+| Proposal | Idea | Why it stalled | Cost |
+|---|---|---|---|
+| #7396, #7437 | Critical-path scheduling from recorded timings | needs design; "persist timings in SQLite first" | C |
+| #12912, #9157 | Memory-aware jobs, linker cap, load-average | Cargo can't see linker invocations | C |
+| #17483, rust#160697 | `--jobs-frontend` for critical-path / last crates | balancing many rustcs unsolved | N |
+| #17391, #7786, PR #17514 | Return jobserver tokens promptly / fairness | PR closed for policy reasons | C |
+| #9019 | `-Zno-link` / `-Zlink-only` as a separate schedulable step | blocked on rust#141706 | N |
+| #3501, #15422, PR #15627 | Reuse metadata between check and build | metadata incompatible; needs compiler work | R |
+| PR #10998 | Resolve the real rustc once and skip the rustup proxy per call (10–30 ms each) | "fix in rustup" | C |
+| PRs #17283, #17281, #17294 | Share `rustc -vV` probes; O(1) dispatch; skip lockfile compare when identical | "only first use" / policy closures | C |
+| #6908, PR #13584 | Index cache in SQLite (fewer inodes; Windows Defender) | not near-term | C |
+| #16062 | Streaming build scripts so `-sys` C builds pipeline | blocked on link-only | C(+N) |
+| #2944 | Cache compiled doctests | no compiler API | C+N |
+| #10839 | Keep artifacts for different RUSTFLAGS side by side (key the directory, not `-C metadata`) | unsupported | C |
+| #14941 | Package verify as `check` (opt-in) | build catches more | C |
+| #9741 | `cargo install a b c` in parallel | not implemented | C |
+| #15969 | `[lints.clippy]` edits shouldn't rebuild `cargo build` | no shared state | C |
+| #9931, #6835 | No full source scan on a build script's first run | first-run ambiguity | C |
+| PR #14691 | mimalloc for Cargo itself | needs info | C |
+| #12695 | No PDBs for build scripts / proc macros on Windows | linker unknown | C |
+| rust#129102 | `-Zcache-proc-macros` | unsound for impure macros | N |
+
+rustc already merged the prerequisite for early cutoff: the crate hash (SVH) is
+now computed from encoded metadata (rust#154724, `-Zmetadata-crate-hash`, on by
+default on nightly).
