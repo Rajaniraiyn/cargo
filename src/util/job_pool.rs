@@ -240,7 +240,7 @@ fn os_background() -> bool {
         {
             // SAFETY: as above.
             let darwin = unsafe { libc::getpriority(libc::PRIO_DARWIN_PROCESS, 0) };
-            if darwin > 0 && darwin & libc::PRIO_DARWIN_BG != 0 {
+            if darwin > 0 {
                 return true;
             }
         }
