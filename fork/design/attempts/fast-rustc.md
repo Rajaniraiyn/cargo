@@ -108,19 +108,23 @@ Status: adopted
 - **Revisit when:** probes depend on something not in the key; add it to
   `SHARED_ENV`.
 
-## Run the whole testsuite as stock Cargo (2026-12-06, adopted, caused one failure)
+## Run the whole testsuite as stock Cargo (2026-12-06, tried and reverted)
 
-Status: adopted
+Status: abandoned
 
 - **Idea:** deviations change command lines and files that thousands of tests
   assert on (the `embed-metadata` flag on a beta or nightly rustc, the shared
-  cache directory), so `cargo-test-support` now sets `CARGO_FORK_MODE=stock`
-  and the deviation tests set `default` again.
+  cache directory), so make `cargo-test-support` set `CARGO_FORK_MODE=stock`
+  and let deviation tests turn theirs on.
 - **Failure:** eight `cargo_config` tests print the environment variables that
-  may affect config, so the new variable showed up in their snapshots (found
-  on CI, fixed by updating the snapshots).
-- **Revisit when:** a different mechanism that doesn't show up in `cargo config
-  get` (a `__CARGO_TEST_*` variable) is wanted.
+  may affect config, so the new variable showed up in their snapshots (CI).
+  After merging `main`, the harness already had its own switch
+  (`__CARGO_FORK_TEST_MODE`: the suite runs with deviations on, and one CI job
+  runs it in stock mode), and `fork_freshness` depends on that, so the stock
+  default was dropped. `fork_fast_rustc` tests set `CARGO_FORK_MODE`
+  explicitly either way.
+- **Revisit when:** beta/nightly CI rows show existing tests that assert the
+  rustc command line and break under `embed-metadata`.
 
 ## Known gaps
 

@@ -1,8 +1,8 @@
 //! Tests for this fork's `fast-rustc` and `embed-metadata` deviations.
 //!
-//! The testsuite runs as stock Cargo (`CARGO_FORK_MODE=stock`), so each test
-//! turns the deviation under test on with `CARGO_FORK_MODE=default`, and the
-//! stock tests check that nothing changes without it.
+//! Each test sets `CARGO_FORK_MODE` itself (the testsuite may run with the fork
+//! in either mode, see `__CARGO_FORK_TEST_MODE`), and the
+//! stock tests check that nothing changes without the deviation.
 
 use std::fs;
 use std::path::{Path, PathBuf};

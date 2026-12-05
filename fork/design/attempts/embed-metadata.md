@@ -63,9 +63,3 @@ Status: not adopted
   upstream defers them. Mixed `["lib", "dylib"]` units are excluded for the
   same reason (one rustc invocation can't treat the two outputs differently).
 - **Revisit when:** cargo stops uplifting dylibs (upstream follow-up).
-
-## Test harness: stock by default (2026-12-06)
-
-On a beta or nightly rustc the deviation changes command lines that many tests
-assert on, so the whole suite runs with `CARGO_FORK_MODE=stock` (see
-`fast-rustc.md`).
