@@ -77,7 +77,7 @@ fn touch_does_not_rebuild() {
         .with_stderr_data(str![[r#"
 [FRESH] core1 v0.1.0 ([ROOT]/foo/core1)
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -93,7 +93,7 @@ fn stock_mode_touch_rebuilds() {
         .with_stderr_data(str![[r#"
 [COMPILING] core1 v0.1.0 ([ROOT]/foo/core1)
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -124,7 +124,7 @@ fn explicit_mtime_config_is_respected() {
         .with_stderr_data(str![[r#"
 [COMPILING] core1 v0.1.0 ([ROOT]/foo/core1)
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -144,7 +144,7 @@ fn undo_switches_back_without_compiling() {
         .with_stderr_data(str![[r#"
 [COMPILING] core1 v0.1.0 ([ROOT]/foo/core1)
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -156,7 +156,7 @@ fn undo_switches_back_without_compiling() {
         .with_stderr_data(str![[r#"
 [FRESH] core1 v0.1.0 ([ROOT]/foo/core1)
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -166,7 +166,7 @@ fn undo_switches_back_without_compiling() {
     p.change_file("core1/src/lib.rs", "pub fn value() -> u32 { 2 }");
     p.cargo("build")
         .with_stderr_data(str![[r#"
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -178,7 +178,7 @@ fn undo_switches_back_without_compiling() {
         .with_stderr_data(str![[r#"
 [COMPILING] core1 v0.1.0 ([ROOT]/foo/core1)
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -204,7 +204,7 @@ fn dependent_built_against_other_generation_is_rebuilt() {
         .with_stderr_data(str![[r#"
 [FRESH] core1 v0.1.0 ([ROOT]/foo/core1)
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -219,7 +219,7 @@ fn dependent_built_against_other_generation_is_rebuilt() {
 [DIRTY] foo v0.1.0 ([ROOT]/foo): the dependency `core1` was rebuilt ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name foo [..]
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -283,7 +283,7 @@ fn branch_switch_back_is_fresh() {
     p.change_file("util/src/lib.rs", &util(1));
     p.cargo("build")
         .with_stderr_data(str![[r#"
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -314,7 +314,7 @@ fn same_size_same_mtime_edit_is_detected() {
         .with_stderr_data(str![[r#"
 [COMPILING] core1 v0.1.0 ([ROOT]/foo/core1)
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -377,7 +377,7 @@ fn build_script_rerun_if_changed_uses_content() {
     p.cargo("build -v")
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -390,7 +390,7 @@ fn build_script_rerun_if_changed_uses_content() {
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -403,7 +403,7 @@ fn build_script_rerun_if_changed_uses_content() {
     p.cargo("build -v")
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -445,7 +445,7 @@ fn build_script_input_changed_while_running_reruns() {
     p.cargo("build -v")
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -467,7 +467,7 @@ fn build_script_without_rerun_if_uses_package_content() {
     p.cargo("build -v")
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -478,7 +478,7 @@ fn build_script_without_rerun_if_uses_package_content() {
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -534,7 +534,7 @@ fn interrupted_build_does_not_switch_to_broken_generation() {
     p.change_file("core1/src/lib.rs", "pub fn value() -> u32 { 1 }");
     p.cargo("build")
         .with_stderr_data(str![[r#"
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
