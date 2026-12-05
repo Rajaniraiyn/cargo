@@ -1342,6 +1342,12 @@ fn rustc_info() -> &'static RustcInfo {
     RUSTC_INFO.get_or_init(RustcInfo::new)
 }
 
+/// Whether the testsuite runs the fork in stock mode
+/// (`__CARGO_FORK_TEST_MODE=stock`), where it must behave like upstream Cargo.
+pub fn fork_stock_mode() -> bool {
+    env::var("__CARGO_FORK_TEST_MODE").is_ok_and(|m| m == "stock")
+}
+
 /// The rustc host such as `x86_64-unknown-linux-gnu`.
 pub fn rustc_host() -> &'static str {
     &rustc_info().host
@@ -1407,6 +1413,11 @@ pub trait TestEnvCommandExt: Sized {
             if k.starts_with("CARGO_") {
                 self = self.env_remove(&k);
             }
+        }
+        // Fork: `__CARGO_FORK_TEST_MODE=stock` runs the testsuite with every
+        // deviation off, to check that stock mode still behaves like upstream.
+        if let Ok(mode) = env::var("__CARGO_FORK_TEST_MODE") {
+            self = self.env("CARGO_FORK_MODE", mode);
         }
         if env::var_os("RUSTUP_TOOLCHAIN").is_some() {
             // Override the PATH to avoid executing the rustup wrapper thousands

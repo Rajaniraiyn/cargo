@@ -18,7 +18,9 @@ use cargo_test_support::compare::assert_e2e;
 use cargo_test_support::paths::cargo_home;
 use cargo_test_support::registry::Package;
 use cargo_test_support::str;
-use cargo_test_support::{basic_manifest, cross_compile, is_coarse_mtime, project, project_in};
+use cargo_test_support::{
+    basic_manifest, cross_compile, fork_stock_mode, is_coarse_mtime, project, project_in,
+};
 use cargo_test_support::{git, rustc_host, sleep_ms, slow_cpu_multiplier, symlink_supported};
 use cargo_util::paths::dylib_path_envvar;
 use cargo_util::paths::{self, remove_dir_all};
@@ -2449,8 +2451,10 @@ fn testing_and_such() {
     p.root().move_into_the_past();
 
     println!("test");
-    p.cargo("test -vj1")
-        .with_stderr_data(str![[r#"
+    // Fork (`content-freshness`): `src/lib.rs` was rewritten with the same
+    // content, so the build script and the library stay fresh.
+    let expected = if fork_stock_mode() {
+        str![[r#"
 [DIRTY] foo v0.5.0 ([ROOT]/foo): the precalculated components changed
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
@@ -2461,7 +2465,20 @@ fn testing_and_such() {
 [DOCTEST] foo
 [RUNNING] `rustdoc [..]--test [..]`
 
-"#]])
+"#]]
+    } else {
+        str![[r#"
+[COMPILING] foo v0.5.0 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `test` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/foo-[HASH][EXE]`
+[DOCTEST] foo
+[RUNNING] `rustdoc [..]--test [..]`
+
+"#]]
+    };
+    p.cargo("test -vj1")
+        .with_stderr_data(expected)
         .with_stdout_data(str![[r#"
 
 running 0 tests
@@ -2878,7 +2895,7 @@ fn out_dir_is_preserved() {
     );
     p.cargo("check -v")
         .with_stderr_data(str![[r#"
-[DIRTY] foo v0.5.0 ([ROOT]/foo): the file `build.rs` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`build.rs`[..]
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name build_script_build [..]`
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
@@ -4524,7 +4541,7 @@ fn rebuild_only_on_explicit_paths() {
     println!("run without");
     p.cargo("check -v")
         .with_stderr_data(str![[r#"
-[DIRTY] foo v0.5.0 ([ROOT]/foo): the file `foo` is missing
+[DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`foo` is missing
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc [..] src/lib.rs [..]`
@@ -4547,7 +4564,7 @@ fn rebuild_only_on_explicit_paths() {
     println!("run with");
     p.cargo("check -v")
         .with_stderr_data(str![[r#"
-[DIRTY] foo v0.5.0 ([ROOT]/foo): the file `foo` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`foo`[..]
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc [..] src/lib.rs [..]`
@@ -4583,7 +4600,7 @@ fn rebuild_only_on_explicit_paths() {
     p.change_file("foo", "// modified");
     p.cargo("check -v")
         .with_stderr_data(str![[r#"
-[DIRTY] foo v0.5.0 ([ROOT]/foo): the file `foo` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`foo`[..]
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc [..] src/lib.rs [..]`
@@ -4597,7 +4614,7 @@ fn rebuild_only_on_explicit_paths() {
     fs::remove_file(p.root().join("bar")).unwrap();
     p.cargo("check -v")
         .with_stderr_data(str![[r#"
-[DIRTY] foo v0.5.0 ([ROOT]/foo): the file `bar` is missing
+[DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`bar` is missing
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc [..] src/lib.rs [..]`
@@ -6332,7 +6349,7 @@ fn rerun_if_directory() {
     // Because the directory doesn't exist, it will trigger a rebuild every time.
     // https://github.com/rust-lang/cargo/issues/6003
     dirty(str![[r#"
-[DIRTY] foo v0.1.0 ([ROOT]/foo): the file `somedir` is missing
+[DIRTY] foo v0.1.0 ([ROOT]/foo): [..]`somedir` is missing
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]`
@@ -6347,7 +6364,7 @@ fn rerun_if_directory() {
     // Empty directory.
     fs::create_dir(p.root().join("somedir")).unwrap();
     dirty(str![[r#"
-[DIRTY] foo v0.1.0 ([ROOT]/foo): the file `somedir` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.1.0 ([ROOT]/foo): [..]`somedir`[..]
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]`
@@ -6364,7 +6381,7 @@ fn rerun_if_directory() {
     p.change_file("somedir/foo", "");
     p.change_file("somedir/bar", "");
     dirty(str![[r#"
-[DIRTY] foo v0.1.0 ([ROOT]/foo): the file `somedir` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.1.0 ([ROOT]/foo): [..]`somedir`[..]
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]`
@@ -6380,7 +6397,7 @@ fn rerun_if_directory() {
     // Add a symlink.
     p.symlink("foo", "somedir/link");
     dirty(str![[r#"
-[DIRTY] foo v0.1.0 ([ROOT]/foo): the file `somedir` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.1.0 ([ROOT]/foo): [..]`somedir`[..]
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]`
@@ -6397,7 +6414,7 @@ fn rerun_if_directory() {
     fs::remove_file(p.root().join("somedir/link")).unwrap();
     p.symlink("bar", "somedir/link");
     dirty(str![[r#"
-[DIRTY] foo v0.1.0 ([ROOT]/foo): the file `somedir` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.1.0 ([ROOT]/foo): [..]`somedir`[..]
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]`
@@ -6413,7 +6430,7 @@ fn rerun_if_directory() {
     // Remove a file.
     fs::remove_file(p.root().join("somedir/foo")).unwrap();
     dirty(str![[r#"
-[DIRTY] foo v0.1.0 ([ROOT]/foo): the file `somedir` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
+[DIRTY] foo v0.1.0 ([ROOT]/foo): [..]`somedir`[..]
 [COMPILING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]`

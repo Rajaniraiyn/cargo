@@ -216,7 +216,9 @@ fn compile<'gctx>(
         .unwrap_or_default()
     {
         FingerprintMethod::Content => {
-            if !build_runner.bcx.gctx.cli_unstable().checksum_freshness {
+            if !build_runner.bcx.gctx.cli_unstable().checksum_freshness
+                && !build_runner.fork_content
+            {
                 build_runner.bcx.gctx.shell().warn(
                     r#"ignoring `build.fingerprint = "content"` without `-Zchecksum-freshness`"#,
                 )?;
@@ -364,6 +366,9 @@ fn rustc(
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let is_local = unit.is_local();
+    let generation = build_runner.fork_content;
+    let hash_inputs = fork_hash_inputs(build_runner, unit);
+    let lean = build_runner.lean_writes;
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = if !sbom_files.is_empty() {
         Some(build_sbom(build_runner, unit)?)
@@ -436,7 +441,7 @@ fn rustc(
         }
 
         state.running(&rustc);
-        let timestamp = paths::set_invocation_time(&timestamp_file)?;
+        let timestamp = fingerprint::set_invocation_time(&timestamp_file, generation)?;
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());
@@ -525,6 +530,8 @@ fn rustc(
                 // Do not track source files in the fingerprint for registry dependencies.
                 is_local,
                 &env_config,
+                hash_inputs.as_deref().map(|cache| (cache, timestamp)),
+                lean,
             )
             .with_context(|| {
                 internal(format!(
@@ -533,8 +540,12 @@ fn rustc(
                 ))
             })?;
             // This mtime shift allows Cargo to detect if a source file was
-            // modified in the middle of the build.
-            paths::set_file_time_no_err(dep_info_loc, timestamp);
+            // modified in the middle of the build. Content freshness detects
+            // that from the timestamp file instead, so with `lean-writes` the
+            // mtime-only write is skipped.
+            if !(lean && hash_inputs.is_some()) {
+                paths::set_file_time_no_err(dep_info_loc, timestamp);
+            }
         }
 
         Ok(())
@@ -639,6 +650,20 @@ fn downgrade_lock_to_shared(lock: LockKey) -> Work {
 
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
 /// final target. This must happen during both "Fresh" and "Compile".
+/// Fork (`content-freshness`): the stat cache to hash a unit's dep-info inputs
+/// with after it is built, if Cargo (rather than nightly rustc) records their
+/// checksums.
+fn fork_hash_inputs(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<Arc<fingerprint::StatCache>> {
+    if build_runner.fork_content && unit.is_local() {
+        build_runner.stat_cache.clone()
+    } else {
+        None
+    }
+}
+
 fn link_targets(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
@@ -1045,6 +1070,9 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
         .to_path_buf();
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let is_local = unit.is_local();
+    let generation = build_runner.fork_content;
+    let hash_inputs = fork_hash_inputs(build_runner, unit);
+    let lean = build_runner.lean_writes;
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
     let capture_rusage = build_runner.bcx.capture_rusage();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
@@ -1116,7 +1144,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
             }
         };
         state.running(&rustdoc);
-        let timestamp = paths::set_invocation_time(&timestamp_file)?;
+        let timestamp = fingerprint::set_invocation_time(&timestamp_file, generation)?;
 
         let (stats, result) = rustdoc.exec_with_streaming(
             &mut |line| on_stdout_line(state, line, package_id, &target),
@@ -1160,6 +1188,8 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 // Should we track source file for doc gen?
                 is_local,
                 &env_config,
+                hash_inputs.as_deref().map(|cache| (cache, timestamp)),
+                lean,
             )
             .with_context(|| {
                 internal(format_args!(
@@ -1168,8 +1198,10 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 ))
             })?;
             // This mtime shift allows Cargo to detect if a source file was
-            // modified in the middle of the build.
-            paths::set_file_time_no_err(dep_info_loc, timestamp);
+            // modified in the middle of the build (see `rustc` above).
+            if !(lean && hash_inputs.is_some()) {
+                paths::set_file_time_no_err(dep_info_loc, timestamp);
+            }
         }
 
         Ok(())

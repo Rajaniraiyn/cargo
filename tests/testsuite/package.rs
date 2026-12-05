@@ -58,7 +58,7 @@ src/main.rs
 "#]])
         .run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [WARNING] manifest has no documentation, homepage or repository
  |
  = [NOTE] see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
@@ -68,7 +68,7 @@ src/main.rs
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
@@ -258,7 +258,7 @@ fn package_verification() {
     let p = project().file("src/main.rs", "fn main() {}").build();
     p.cargo("build").run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [WARNING] manifest has no description, license, license-file, documentation, homepage or repository
  |
  = [NOTE] see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
@@ -268,7 +268,7 @@ fn package_verification() {
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 }
 
@@ -765,14 +765,14 @@ src/main.rs
 "#]])
         .run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [PACKAGING] foo v0.0.1 ([ROOT]/foo)
 [PACKAGED] 4 files, [FILE_SIZE]B ([FILE_SIZE]B compressed)
 [VERIFYING] foo v0.0.1 ([ROOT]/foo)
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
@@ -818,7 +818,7 @@ fn repackage_on_source_change() {
 
     // Check that cargo rebuilds the tarball
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [WARNING] manifest has no description, license, license-file, documentation, homepage or repository
  |
  = [NOTE] see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
@@ -828,7 +828,7 @@ fn repackage_on_source_change() {
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     // Check that the tarball contains the added file
@@ -3692,14 +3692,14 @@ src/main.rs
 "#]])
         .run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [PACKAGING] foo v0.0.1 ([ROOT]/foo)
 [PACKAGED] 4 files, [FILE_SIZE]B ([FILE_SIZE]B compressed)
 [VERIFYING] foo v0.0.1 ([ROOT]/foo)
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
@@ -3797,14 +3797,14 @@ src/main.rs
 "#]])
         .run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [PACKAGING] foo v0.0.1 ([ROOT]/foo)
 [PACKAGED] 5 files, [FILE_SIZE]B ([FILE_SIZE]B compressed)
 [VERIFYING] foo v0.0.1 ([ROOT]/foo)
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
@@ -3918,14 +3918,14 @@ src/main.rs.bak
 "#]])
         .run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [PACKAGING] foo v0.0.1 ([ROOT]/foo)
 [PACKAGED] 7 files, [FILE_SIZE]B ([FILE_SIZE]B compressed)
 [VERIFYING] foo v0.0.1 ([ROOT]/foo)
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
@@ -4017,7 +4017,7 @@ src/lib.rs
 
 "#]])
         .run();
-    p.cargo("package").with_stderr_data(str![[r#"
+    p.cargo("package").with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [WARNING] manifest has no documentation, homepage or repository
  |
  = [NOTE] see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
@@ -4032,7 +4032,7 @@ src/lib.rs
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]]).run();
+"#]])).run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
     validate_crate_contents(
@@ -4131,7 +4131,7 @@ src/main.rs
 "#]])
         .run();
     p.cargo("package")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [WARNING] manifest has no documentation, homepage or repository
  |
  = [NOTE] see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
@@ -4141,7 +4141,7 @@ src/main.rs
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
@@ -7189,7 +7189,7 @@ fn registry_inference_ignores_unpublishable() {
         .run();
 
     p.cargo("package --registry=alternative")
-        .with_stderr_data(str![[r#"
+        .with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [PACKAGING] dep v0.1.0 ([ROOT]/foo/dep)
 [PACKAGED] 4 files, [FILE_SIZE]B ([FILE_SIZE]B compressed)
 [PACKAGING] main v0.0.1 ([ROOT]/foo/main)
@@ -7203,7 +7203,7 @@ fn registry_inference_ignores_unpublishable() {
 [COMPILING] main v0.0.1 ([ROOT]/foo/target/package/main-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]])
+"#]]))
         .run();
 }
 

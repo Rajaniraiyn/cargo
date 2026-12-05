@@ -20,6 +20,9 @@ use cargo_util::Sha256;
 use cargo_util::paths;
 use serde::Serialize;
 
+use filetime::FileTime;
+
+use super::content::StatCache;
 use crate::CARGO_ENV;
 use crate::CargoResult;
 use crate::workspace::manifest::ManifestMetadata;
@@ -302,6 +305,8 @@ pub fn translate_dep_info(
     rustc_cmd: &ProcessBuilder,
     allow_package: bool,
     env_config: &Arc<HashMap<String, OsString>>,
+    hash_inputs: Option<(&StatCache, FileTime)>,
+    lean: bool,
 ) -> CargoResult<()> {
     let depinfo = parse_rustc_dep_info(rustc_dep_info)?;
 
@@ -378,6 +383,15 @@ pub fn translate_dep_info(
     };
 
     for (file, checksum_info) in depinfo.files {
+        // Fork (`content-freshness`): rustc on stable doesn't emit checksums,
+        // so hash the file now that rustc is done (see `content::record`).
+        let checksum_info = match (checksum_info, hash_inputs) {
+            (None, Some((cache, started))) => {
+                let abs_file = rustc_cwd.join(&file);
+                super::content::record(&abs_file, cache, started)
+            }
+            (checksum_info, _) => checksum_info,
+        };
         let Some((path_type, path)) = serialize_path(file) else {
             continue;
         };
@@ -387,7 +401,7 @@ pub fn translate_dep_info(
             checksum_info.map(|(len, checksum)| (len, checksum.to_string())),
         ));
     }
-    paths::write(cargo_dep_info, on_disk_info.serialize()?)?;
+    super::write_maybe_lean(cargo_dep_info, &on_disk_info.serialize()?, lean)?;
     Ok(())
 }
 
