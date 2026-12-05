@@ -78,6 +78,33 @@ Status: adopted
   and mtime: a same-size edit that also restores the mtime is missed, as it is
   by stock Cargo.
 
+## Future mtimes off Unix (2026-12-06, `dev/freshness`, adopted)
+
+Status: adopted
+
+- **Found by:** Windows CI. `build_script_rerun_if_changed_uses_content`
+  sets `assets/one.txt`'s mtime an hour ahead; afterwards the `assets`
+  directory was never recorded ("the checksum for file `assets` is
+  missing"), so the script reran on every build. The same applied to any
+  rustc input: once one input of a unit had a future mtime, every rebuild of
+  that unit left it unrecorded, so the unit rebuilt every time. That is
+  stock Cargo's behaviour with future mtimes, but content mode exists to
+  avoid it.
+- **Why:** off Unix std has no change time, so "changed" is the mtime, and
+  a future mtime is always at or after the invocation timestamp.
+- **Fix:** before a dirty unit starts (`prepare_target`), Cargo stats the
+  inputs it recorded last time (`StatCache::observe`). After the unit ran, a
+  file whose mtime is still in the future *and* whose stat equals that
+  earlier stat is recorded: any write during the build would have set the
+  mtime to the present, changing the stat. A file without an earlier stat
+  (a new input) is still treated as racy, so it is recorded on the next
+  build. On Unix this never triggers (ctime can't be in the future).
+- **Rejected:** "racy only if `started <= mtime <= now`" alone. With a
+  network filesystem whose clock is ahead, a write during the build would
+  get a future mtime and be trusted.
+- Test: `future_mtime_input_is_recorded_when_another_input_changes` (rustc
+  unit), plus the build-script test above; both only bite off Unix.
+
 ## Content freshness alone does not fix undo (2026-12-06, analysis)
 
 Status: led to "previous generation per unit"
@@ -178,6 +205,12 @@ Status: adopted
   entries (names, contents, symlink targets). A script that rewrites its own
   input while running reruns next time
   (`build_script_input_changed_while_running_reruns`).
+- `cargo package` re-verifying identical contents is now fresh: the
+  re-extracted files are byte-identical to the ones the earlier
+  verification compiled, and verification shares the build dir for exactly
+  that reuse. Stock Cargo recompiles because extraction gives new mtimes.
+  Upstream tests expecting the second `[COMPILING]` go through
+  `fork_freshness::reverified`.
 - Old-style scripts without `rerun-if-*` (and rustdoc) were fingerprinted by
   the newest mtime in the package; they now use a content hash of the
   package's files, through the stat cache.
@@ -228,10 +261,11 @@ written.
   path units have other versions or dependencies, so they build into other
   unit directories and the originals are still there, fresh by content.
 - **Edits** (the edit steps, builds from scratch, `check`/`clippy` after a
-  build) cost the same as stock on Linux and Windows. On macOS ripgrep the
-  fork's edit steps were 1–2 s slower with the same units compiled; cargo on
-  macOS was not. Re-run with `repeat=3` to tell noise from overhead: see the
-  report.
+  build) cost the same as stock. In the first run the fork's macOS ripgrep
+  edit steps were 1–2 s slower; a re-run with `repeat=3` (run 47570838981,
+  means of 3) shows runner noise: edit leaf 2.63 s stock, 2.62 s fork,
+  3.44 s fork-stock; edit core 3.40 / 3.31 / 3.85 s; no-op 0.15 / 0.14 /
+  0.16 s.
 - **No-op cost**, cargo workspace, `cargo check` with everything fresh,
   20 runs × 3 rounds, local (i7-13620H, btrfs): stock 0.298 s, fork 0.311 s
   per run (+4%, within run-to-run spread). CI no-op `build`: Linux 0.23 →
