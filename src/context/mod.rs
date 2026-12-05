@@ -482,7 +482,16 @@ impl GlobalContext {
             Some(fast) if fast.owns(&rustc_path) => fast.env.clone(),
             _ => Vec::new(),
         };
-        let shared_cache_dir = (self.cache_rustc_info
+        // Only the plain toolchain rustc shares probes: a custom `RUSTC` or a
+        // wrapper can answer differently depending on things the cache key
+        // doesn't see (its own environment), so those keep per-target-dir caches.
+        let plain_rustc = self
+            .maybe_get_tool("rustc", &self.build_config()?.rustc)
+            .is_none()
+            && wrapper.is_none()
+            && rustc_workspace_wrapper.is_none();
+        let shared_cache_dir = (plain_rustc
+            && self.cache_rustc_info
             && self.fork()?.is_enabled(crate::fork::Deviation::FastRustc))
         .then(|| {
             self.cargo_home

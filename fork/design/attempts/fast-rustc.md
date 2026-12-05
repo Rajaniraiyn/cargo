@@ -100,6 +100,13 @@ Status: adopted
   cache misses and log "seeding rustc info cache"; different `RUSTFLAGS`
   miss; stock mode and `CARGO_CACHE_RUSTC_INFO=0` create no shared file. The
   existing `rustc_info_cache` tests still pass.
+- **Failure and fix:** the first version shared for wrapped and custom rustcs
+  too, and two existing tests failed on CI (`build::rustc_wrapper_queries`,
+  `cfg::bad_cfg_discovery`): the key doesn't see a custom rustc's own
+  environment (`FUNKY_MODE`), and the wrapper and workspace-wrapper roles hash
+  alike. Stock only escaped because the target dir doesn't exist when its cache
+  is first written. Now the shared cache is used only for the plain toolchain
+  rustc (no `RUSTC`, `build.rustc`, or wrapper).
 - **Limit:** a run saves the shared file when its cache is dropped, so the
   first cargo that creates a target dir may probe `-vV` twice (the early
   `Rustc` created before the target dir exists, and the later one) before the

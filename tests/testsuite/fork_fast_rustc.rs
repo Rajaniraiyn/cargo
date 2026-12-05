@@ -367,6 +367,27 @@ fn rustc_info_is_not_shared_in_stock_mode() {
 }
 
 #[cargo_test]
+fn rustc_info_is_not_shared_with_a_custom_rustc_or_wrapper() {
+    // A custom rustc can answer differently depending on its own environment,
+    // which the cache key doesn't see.
+    let a = project()
+        .at("a")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    a.cargo("build")
+        .env("CARGO_FORK_MODE", "default")
+        .env("RUSTC", "rustc")
+        .run();
+    assert!(shared_cache_files().is_empty());
+    let wrapper = crate::utils::tools::echo_wrapper();
+    a.cargo("build --target-dir other")
+        .env("CARGO_FORK_MODE", "default")
+        .env("RUSTC_WRAPPER", wrapper)
+        .run();
+    assert!(shared_cache_files().is_empty());
+}
+
+#[cargo_test]
 fn rustc_info_is_not_shared_when_caching_is_off() {
     let a = project()
         .at("a")
