@@ -98,6 +98,8 @@ deviations! {
     Gc = "gc", Default;
     /// `cargo install` reuses the shared store and builds several crates at once.
     InstallReuse = "install-reuse", Default;
+    /// Cache C/C++ objects compiled by build scripts (cc, cmake) across worktrees.
+    NativeObjectCache = "native-object-cache", Default;
 
     /// No debuginfo for dependencies.
     LeanDeps = "lean-deps", OptIn;
