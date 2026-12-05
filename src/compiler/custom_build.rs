@@ -498,6 +498,10 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let id = unit.pkg.package_id();
     let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
     let timestamp_file = build_runner.files().timestamp_file(unit);
+    let generation = build_runner.fork_content;
+    // Fork: content freshness compares recorded checksums, not `output`'s mtime.
+    let content_mode = build_runner.fork_content && unit.is_local();
+    let lean = build_runner.lean_writes;
     let host_target_root = build_runner.files().host_dest().map(|v| v.to_path_buf());
     let all = (
         id,
@@ -590,7 +594,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
 
         // And now finally, run the build command itself!
         state.running(&cmd);
-        let timestamp = paths::set_invocation_time(&timestamp_file)?;
+        let timestamp = fingerprint::set_invocation_time(&timestamp_file, generation)?;
         let prefix = format!("[{} {}] ", id.name(), id.version());
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
@@ -681,12 +685,19 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         // This is also the location where we provide feedback into the build
         // state informing what variables were discovered via our script as
         // well.
-        paths::write(&run_files.stdout, &output.stdout)?;
+        fingerprint::write_maybe_lean(&run_files.stdout, &output.stdout, lean)?;
         // This mtime shift allows Cargo to detect if a source file was
-        // modified in the middle of the build.
-        paths::set_file_time_no_err(run_files.stdout, timestamp);
-        paths::write(&run_files.stderr, &output.stderr)?;
-        paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
+        // modified in the middle of the build. Content freshness detects that
+        // from the timestamp file instead (see `record_build_script_inputs`).
+        if !(lean && content_mode) {
+            paths::set_file_time_no_err(run_files.stdout, timestamp);
+        }
+        fingerprint::write_maybe_lean(&run_files.stderr, &output.stderr, lean)?;
+        fingerprint::write_maybe_lean(
+            &run_files.root_output,
+            paths::path2bytes(&script_out_dir)?,
+            lean,
+        )?;
         let parsed_output = BuildOutput::parse(
             &output.stdout,
             library_name,

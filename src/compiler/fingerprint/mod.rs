@@ -377,6 +377,7 @@
 //! [`CompileMode::RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
 //! [`A-rebuild-detection`]: https://github.com/rust-lang/cargo/issues?q=is%3Aissue+is%3Aopen+label%3AA-rebuild-detection
 
+mod content;
 mod dep_info;
 mod dirty_reason;
 mod rustdoc;
@@ -423,6 +424,8 @@ use super::UnitIndex;
 use super::Work;
 use super::custom_build::BuildDeps;
 
+pub use self::content::StatCache;
+pub use self::content::set_invocation_time;
 pub use self::dep_info::Checksum;
 pub use self::dep_info::parse_dep_info;
 pub use self::dep_info::parse_rustc_dep_info;
@@ -544,6 +547,18 @@ pub fn prepare_target(
     // But the executable is corrupt and needs to be rebuilt. Clearing the
     // fingerprint at step 3 ensures that Cargo never mistakes a partially
     // written output as up-to-date.
+    //
+    // Fork (`content-freshness`): a complete current generation is moved aside
+    // instead, so a later build can switch back to it (see
+    // `content::UnitGenerations`). That also leaves no fingerprint behind.
+    if let Some(generations) = unit_generations(build_runner, unit)
+        && paths::read(&loc).is_ok_and(|hash| !hash.is_empty())
+        && fingerprint.outputs.iter().all(|o| o.exists())
+    {
+        if let Err(e) = generations.stash_current() {
+            debug!("failed to keep previous generation of {}: {e}", unit.pkg);
+        }
+    }
     if loc.exists() {
         // Truncate instead of delete so that compare_old_fingerprint will
         // still log the reason for the fingerprint failure instead of just
@@ -551,6 +566,8 @@ pub fn prepare_target(
         // this build fails.
         paths::write(&loc, b"")?;
     }
+
+    let lean = build_runner.lean_writes;
 
     let write_fingerprint = if unit.mode.is_run_custom_build() {
         // For build scripts the `local` field of the fingerprint may change
@@ -568,6 +585,14 @@ pub fn prepare_target(
         let output_path = build_runner.build_explicit_deps[unit]
             .build_script_output
             .clone();
+        let record_inputs = content_stat_cache(build_runner, unit).map(|cache| {
+            (
+                cache,
+                build_runner.files().timestamp_file(unit),
+                unit.pkg.root().to_path_buf(),
+                build_root(build_runner),
+            )
+        });
         Work::new(move |_| {
             let outputs = build_script_outputs.lock().unwrap();
             let output = outputs
@@ -583,10 +608,25 @@ pub fn prepare_target(
                 *fingerprint.local.lock().unwrap() = new_local;
             }
 
-            write_fingerprint(&loc, &fingerprint)
+            if let Some((cache, timestamp, pkg_root, build_root)) = &record_inputs {
+                for local in fingerprint.local.lock().unwrap().iter() {
+                    if let LocalFingerprint::RerunIfChanged { output, paths } = local {
+                        record_build_script_inputs(
+                            cache,
+                            timestamp,
+                            pkg_root,
+                            &build_root.join(output),
+                            paths,
+                            lean,
+                        )?;
+                    }
+                }
+            }
+
+            write_fingerprint(&loc, &fingerprint, lean)
         })
     } else {
-        Work::new(move |_| write_fingerprint(&loc, &fingerprint))
+        Work::new(move |_| write_fingerprint(&loc, &fingerprint, lean))
     };
 
     Ok(Job::new_dirty(write_fingerprint, dirty_reason))
@@ -606,6 +646,10 @@ struct DepFingerprint {
     /// The dependency's fingerprint we recursively point to, containing all the
     /// other hash information we'd otherwise need.
     fingerprint: Arc<Fingerprint>,
+    /// Fork (`content-freshness`): the dependency's invocation timestamp file,
+    /// whose generation nonce says which build of it this unit was built
+    /// against. `None` in stock mode and for non-path dependencies.
+    generation_file: Option<PathBuf>,
 }
 
 /// A fingerprint can be considered to be a "short string" representing the
@@ -664,6 +708,16 @@ pub struct Fingerprint {
     /// The rustc target. This is only relevant for `.json` files, otherwise
     /// the metadata hash segregates the units.
     compile_kind: u64,
+    /// Fork (`content-freshness`): the generation of each dependency with a
+    /// [`DepFingerprint::generation_file`], in `deps` order (0 for the others).
+    ///
+    /// This is *not* part of [`Fingerprint::hash_u64`], which dependents
+    /// embed, only of [`Fingerprint::full_hash`], which is what's stored in
+    /// this unit's fingerprint file. Dependents may finish (pipelining) before
+    /// this unit has written its fingerprint, so what they embed must not
+    /// change once this unit has started.
+    #[serde(default, skip_serializing_if = "dep_gens_is_empty")]
+    dep_gens: Mutex<Vec<u64>>,
 
     /// Cached hash of the [`Fingerprint`] struct. Used to improve performance
     /// for hashing.
@@ -730,6 +784,10 @@ impl FsStatus {
     }
 }
 
+fn dep_gens_is_empty(gens: &Mutex<Vec<u64>>) -> bool {
+    gens.lock().unwrap().is_empty()
+}
+
 mod serde_file_time {
     use filetime::FileTime;
     use serde::Deserialize;
@@ -786,6 +844,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
                 memoized_hash: Mutex::new(Some(hash)),
                 ..Fingerprint::new()
             }),
+            generation_file: None,
         })
     }
 }
@@ -934,6 +993,7 @@ impl LocalFingerprint {
         &self,
         mtime_cache: &mut HashMap<PathBuf, FileTime>,
         checksum_cache: &mut HashMap<PathBuf, Checksum>,
+        stat_cache: Option<&StatCache>,
         pkg: &Package,
         build_root: &Path,
         ws_root: &Path,
@@ -990,6 +1050,7 @@ impl LocalFingerprint {
                     FingerprintMethod::Content => Ok(find_stale_file(
                         mtime_cache,
                         checksum_cache,
+                        stat_cache,
                         &dep_info,
                         info.files.iter().map(|(file, checksum)| (file, *checksum)),
                         *fingerprint,
@@ -997,6 +1058,7 @@ impl LocalFingerprint {
                     FingerprintMethod::Mtime => Ok(find_stale_file(
                         mtime_cache,
                         checksum_cache,
+                        stat_cache,
                         &dep_info,
                         info.files.into_keys().map(|p| (p, None)),
                         *fingerprint,
@@ -1004,11 +1066,39 @@ impl LocalFingerprint {
                 }
             }
 
+            // Fork (`content-freshness`): compare the checksums recorded after
+            // the build script last ran (see `record_build_script_inputs`).
+            LocalFingerprint::RerunIfChanged { output, paths } if stat_cache.is_some() => {
+                let recorded = build_root
+                    .join(output)
+                    .with_file_name(content::BUILD_SCRIPT_INPUTS);
+                let Some(info) = parse_dep_info(pkg_root, build_root, ws_root, &recorded)? else {
+                    return Ok(Some(StaleItem::MissingFile { path: recorded }));
+                };
+                let mut files = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let path = pkg_root.join(path);
+                    let Some(checksum) = info.files.get(&path) else {
+                        return Ok(Some(StaleItem::MissingChecksum { path }));
+                    };
+                    files.push((path, *checksum));
+                }
+                Ok(find_stale_file(
+                    mtime_cache,
+                    checksum_cache,
+                    stat_cache,
+                    &recorded,
+                    files,
+                    FingerprintMethod::Content,
+                ))
+            }
+
             // We need to verify that no paths listed in `paths` are newer than
             // the `output` path itself, or the last time the build script ran.
             LocalFingerprint::RerunIfChanged { output, paths } => Ok(find_stale_file(
                 mtime_cache,
                 checksum_cache,
+                stat_cache,
                 &build_root.join(output),
                 paths.iter().map(|p| (pkg_root.join(p), None)),
                 FingerprintMethod::Mtime,
@@ -1046,6 +1136,7 @@ impl Fingerprint {
             rustflags: Vec::new(),
             config: 0,
             compile_kind: 0,
+            dep_gens: Mutex::new(Vec::new()),
             memoized_hash: Mutex::new(None),
             index: UnitIndex::default(),
             fs_status: FsStatus::Stale,
@@ -1070,6 +1161,36 @@ impl Fingerprint {
         let ret = util::hash_u64(self);
         *self.memoized_hash.lock().unwrap() = Some(ret);
         ret
+    }
+
+    /// The hash stored in this unit's fingerprint file: [`Fingerprint::hash_u64`]
+    /// plus, with `content-freshness`, which generation of each path
+    /// dependency this unit was built against. Equal to `hash_u64` otherwise.
+    fn full_hash(&self) -> u64 {
+        let gens = self.dep_gens.lock().unwrap();
+        if gens.is_empty() {
+            self.hash_u64()
+        } else {
+            content::digest((self.hash_u64(), &*gens))
+        }
+    }
+
+    /// Re-reads the generation of each dependency (see [`Fingerprint::dep_gens`]).
+    fn refresh_dep_gens(&self) {
+        if self.deps.iter().all(|d| d.generation_file.is_none()) {
+            return;
+        }
+        let gens = self
+            .deps
+            .iter()
+            .map(|d| {
+                d.generation_file
+                    .as_deref()
+                    .map(content::read_generation)
+                    .unwrap_or(0)
+            })
+            .collect();
+        *self.dep_gens.lock().unwrap() = gens;
     }
 
     /// Compares this fingerprint with an old version which was previously
@@ -1233,6 +1354,25 @@ impl Fingerprint {
             return DirtyReason::FsStatusOutdated(self.fs_status.clone());
         }
 
+        // Fork (`content-freshness`): a dependency switched to another
+        // generation (rebuilt elsewhere, or restored by `UnitGenerations`).
+        {
+            let my_gens = self.dep_gens.lock().unwrap();
+            let old_gens = old.dep_gens.lock().unwrap();
+            if *my_gens != *old_gens {
+                let i = my_gens
+                    .iter()
+                    .zip(old_gens.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                if let Some(dep) = self.deps.get(i) {
+                    return DirtyReason::UnitDependencyInfoChanged {
+                        unit: dep.fingerprint.index,
+                    };
+                }
+            }
+        }
+
         // This typically means some filesystem modifications happened or
         // something transitive was odd. In general we should strive to provide
         // a better error message than this, so if you see this message a lot it
@@ -1252,6 +1392,7 @@ impl Fingerprint {
         &mut self,
         mtime_cache: &mut HashMap<PathBuf, FileTime>,
         checksum_cache: &mut HashMap<PathBuf, Checksum>,
+        stat_cache: Option<&StatCache>,
         pkg: &Package,
         build_root: &Path,
         ws_root: &Path,
@@ -1340,6 +1481,7 @@ impl Fingerprint {
             if let Some(item) = local.find_stale_item(
                 mtime_cache,
                 checksum_cache,
+                stat_cache,
                 pkg,
                 build_root,
                 ws_root,
@@ -1360,6 +1502,74 @@ impl Fingerprint {
     }
 }
 
+impl Fingerprint {
+    /// Runs [`Fingerprint::check_filesystem`] against the previous generation
+    /// of the unit's outputs (see [`content::UnitGenerations`]), returning its
+    /// filesystem status if it is up to date. `self` is left unchanged.
+    fn check_previous_generation(
+        &mut self,
+        generations: &content::UnitGenerations,
+        mtime_cache: &mut HashMap<PathBuf, FileTime>,
+        checksum_cache: &mut HashMap<PathBuf, Checksum>,
+        stat_cache: Option<&StatCache>,
+        pkg: &Package,
+        build_root: &Path,
+        ws_root: &Path,
+        cargo_exe: &Path,
+        gctx: &GlobalContext,
+        timestamp_file: &Path,
+    ) -> CargoResult<Option<FsStatus>> {
+        let Some(prev_timestamp) = generations.in_prev(timestamp_file) else {
+            return Ok(None);
+        };
+        let Some(prev_outputs) = self
+            .outputs
+            .iter()
+            .map(|o| generations.in_prev(o))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let mut prev_local = Vec::new();
+        for local in self.local.get_mut().unwrap().iter() {
+            let LocalFingerprint::CheckDepInfo {
+                dep_info,
+                fingerprint,
+            } = local
+            else {
+                return Ok(None);
+            };
+            let Some(prev) = generations.in_prev(&build_root.join(dep_info)) else {
+                return Ok(None);
+            };
+            prev_local.push(LocalFingerprint::CheckDepInfo {
+                dep_info: prev,
+                fingerprint: *fingerprint,
+            });
+        }
+
+        let outputs = std::mem::replace(&mut self.outputs, prev_outputs);
+        let local = std::mem::replace(self.local.get_mut().unwrap(), prev_local);
+        let fs_status = std::mem::take(&mut self.fs_status);
+        let result = self.check_filesystem(
+            mtime_cache,
+            checksum_cache,
+            stat_cache,
+            pkg,
+            build_root,
+            ws_root,
+            cargo_exe,
+            gctx,
+            &prev_timestamp,
+        );
+        let prev_fs_status = std::mem::replace(&mut self.fs_status, fs_status);
+        self.outputs = outputs;
+        *self.local.get_mut().unwrap() = local;
+        result?;
+        Ok(prev_fs_status.up_to_date().then_some(prev_fs_status))
+    }
+}
+
 impl hash::Hash for Fingerprint {
     fn hash<H: Hasher>(&self, h: &mut H) {
         let Fingerprint {
@@ -1374,6 +1584,7 @@ impl hash::Hash for Fingerprint {
             ref rustflags,
             config,
             compile_kind,
+            dep_gens: _,
             memoized_hash: _,
             index: _,
             fs_status: _,
@@ -1400,6 +1611,7 @@ impl hash::Hash for Fingerprint {
             name,
             public,
             fingerprint,
+            generation_file: _,
         } in deps
         {
             pkg_id.hash(h);
@@ -1430,11 +1642,17 @@ impl DepFingerprint {
             util::hash_u64(dep.unit.pkg.package_id())
         };
 
+        // Only path units can switch generations (see `UnitGenerations`), so
+        // only those are tracked; registry fingerprints stay as in stock mode.
+        let generation_file = (build_runner.fork_content && dep.unit.is_local())
+            .then(|| build_runner.files().timestamp_file(&dep.unit));
+
         Ok(DepFingerprint {
             pkg_id,
             name: dep.extern_crate_name,
             public: dep.public,
             fingerprint,
+            generation_file,
         })
     }
 }
@@ -1532,9 +1750,12 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     let ws_root = build_runner.bcx.ws.root();
     let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
     let timestamp_file = build_runner.files().timestamp_file(unit);
+    let stat_cache = content_stat_cache(build_runner, unit);
+    fingerprint.refresh_dep_gens();
     fingerprint.check_filesystem(
         &mut build_runner.mtime_cache,
         &mut build_runner.checksum_cache,
+        stat_cache.as_deref(),
         &unit.pkg,
         &build_root,
         ws_root,
@@ -1543,11 +1764,100 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         &timestamp_file,
     )?;
 
+    // Fork (`content-freshness`): if the current outputs are out of date but
+    // the previous generation's match the inputs again (an undo, or a switch
+    // back to a branch), switch to it instead of rebuilding.
+    if let Some(generations) = unit_generations(build_runner, unit)
+        && generations.has_prev()
+    {
+        let loc = build_runner.files().fingerprint_file_path(unit, "");
+        let expected = util::to_hex(fingerprint.full_hash());
+        let current_fresh = fingerprint.fs_status.up_to_date()
+            && paths::read(&loc).is_ok_and(|old| old == expected);
+        let prev_loc = generations.in_prev(&loc);
+        let prev_matches =
+            prev_loc.is_some_and(|p| paths::read(&p).is_ok_and(|old| old == expected));
+        if !current_fresh && prev_matches {
+            let prev_fs_status = fingerprint.check_previous_generation(
+                &generations,
+                &mut build_runner.mtime_cache,
+                &mut build_runner.checksum_cache,
+                stat_cache.as_deref(),
+                &unit.pkg,
+                &build_root,
+                ws_root,
+                cargo_exe,
+                build_runner.bcx.gctx,
+                &timestamp_file,
+            )?;
+            if let Some(prev_fs_status) = prev_fs_status {
+                match generations.swap() {
+                    Ok(()) => {
+                        debug!("switched {} to its previous generation", unit.pkg);
+                        fingerprint.fs_status = prev_fs_status;
+                    }
+                    Err(e) => {
+                        debug!("failed to switch generations of {}: {e}", unit.pkg);
+                        fingerprint.fs_status = FsStatus::Stale;
+                    }
+                }
+            }
+        }
+    }
+
     let fingerprint = Arc::new(fingerprint);
     build_runner
         .fingerprints
         .insert(unit.clone(), Arc::clone(&fingerprint));
     Ok(fingerprint)
+}
+
+/// Whether `unit` uses the fork's content freshness (see [`content`]).
+fn content_mode(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    build_runner.fork_content && unit.is_local()
+}
+
+/// The stat cache, if `unit` uses the fork's content freshness.
+fn content_stat_cache(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<Arc<StatCache>> {
+    if content_mode(build_runner, unit) {
+        build_runner.stat_cache.clone()
+    } else {
+        None
+    }
+}
+
+/// The current and previous generation of `unit`, if it keeps one (see
+/// [`content::UnitGenerations`]).
+///
+/// Only units compiled by rustc into their own `out/` directory qualify, and
+/// only if switching outputs can't break debugging: with unpacked split
+/// debuginfo, the binary refers to object files that may live outside `out/`
+/// (in `incremental/`), so those units don't keep a previous generation.
+/// Switching happens while computing fingerprints, so it also requires the
+/// build directory to be locked exclusively, which `-Zfine-grain-locking`
+/// doesn't do at that point.
+fn unit_generations(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> Option<content::UnitGenerations> {
+    if !content_mode(build_runner, unit)
+        || unit.mode.is_run_custom_build()
+        || unit.mode.is_doc()
+        || unit.mode.is_doc_scrape()
+        || unit.mode.is_doc_test()
+        || unit.artifact.is_true()
+        || build_runner.bcx.gctx.cli_unstable().fine_grain_locking
+    {
+        return None;
+    }
+    match unit.profile.split_debuginfo.as_deref() {
+        None | Some("off") | Some("packed") => {}
+        Some(_) => return None,
+    }
+    content::UnitGenerations::new(
+        build_runner.files().out_dir(unit),
+        build_runner.files().fingerprint_dir(unit),
+    )
 }
 
 /// Calculate a fingerprint for a "normal" unit, or anything that's not a build
@@ -1581,12 +1891,14 @@ fn calculate_normal(
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
     let local = if is_any_doc_gen && !rustdoc_depinfo_enabled {
         // rustdoc does not have dep-info files.
-        let fingerprint = pkg_fingerprint(build_runner.bcx, &unit.pkg).with_context(|| {
-            format!(
-                "failed to determine package fingerprint for documenting {}",
-                unit.pkg
-            )
-        })?;
+        let stat_cache = content_stat_cache(build_runner, unit);
+        let fingerprint = pkg_fingerprint(build_runner.bcx, &unit.pkg, stat_cache.as_deref())
+            .with_context(|| {
+                format!(
+                    "failed to determine package fingerprint for documenting {}",
+                    unit.pkg
+                )
+            })?;
         vec![LocalFingerprint::Precalculated(fingerprint)]
     } else {
         let dep_info = dep_info_loc(build_runner, unit);
@@ -1598,6 +1910,8 @@ fn calculate_normal(
                 .build_config()?
                 .fingerprint
                 .unwrap_or_default()
+        } else if content_mode(build_runner, unit) {
+            FingerprintMethod::Content
         } else {
             FingerprintMethod::Mtime
         };
@@ -1718,6 +2032,7 @@ fn calculate_normal(
         rustflags: extra_flags,
         config: Hasher::finish(&config),
         compile_kind,
+        dep_gens: Mutex::new(Vec::new()),
         memoized_hash: Mutex::new(None),
         index: build_runner.bcx.unit_to_index[unit],
         fs_status: FsStatus::Stale,
@@ -1739,6 +2054,7 @@ fn calculate_run_custom_build(
     // Otherwise if we haven't previously executed it we'll just start watching
     // the whole crate.
     let (gen_local, overridden) = build_script_local_fingerprints(build_runner, unit)?;
+    let stat_cache = content_stat_cache(build_runner, unit);
     let deps = &build_runner.build_explicit_deps[unit];
     let local = (gen_local)(
         deps,
@@ -1750,7 +2066,7 @@ By default, if your project contains a build script, cargo scans all files in
 it to determine whether a rebuild is needed. If you don't expect to access the
 file, specify `rerun-if-changed` in your build script.
 See https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed for more information.";
-            pkg_fingerprint(build_runner.bcx, &unit.pkg).map_err(|err| {
+            pkg_fingerprint(build_runner.bcx, &unit.pkg, stat_cache.as_deref()).map_err(|err| {
                 let mut message = format!("failed to determine package fingerprint for build script for {}", unit.pkg);
                 if err.root_cause().is::<io::Error>() {
                     message = format!("{}\n{}", message, IO_ERR_MESSAGE)
@@ -1970,22 +2286,67 @@ fn local_fingerprints_deps(
 
 /// Writes the short fingerprint hash value to `<loc>`
 /// and logs detailed JSON information to `<loc>.json`.
-fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
+fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint, lean: bool) -> CargoResult<()> {
     debug_assert_ne!(fingerprint.rustc, 0);
     // fingerprint::new().rustc == 0, make sure it doesn't make it to the file system.
     // This is mostly so outside tools can reliably find out what rust version this file is for,
     // as we can use the full hash.
-    let hash = fingerprint.hash_u64();
+    fingerprint.refresh_dep_gens();
+    let hash = fingerprint.full_hash();
     debug!("write fingerprint ({:x}) : {}", hash, loc.display());
-    paths::write(loc, util::to_hex(hash).as_bytes())?;
+    write_maybe_lean(loc, util::to_hex(hash).as_bytes(), lean)?;
 
     let json = serde_json::to_string(fingerprint).unwrap();
     if cfg!(debug_assertions) {
         let f: Fingerprint = serde_json::from_str(&json).unwrap();
-        assert_eq!(f.hash_u64(), hash);
+        assert_eq!(f.full_hash(), hash);
     }
-    paths::write(&loc.with_extension("json"), json.as_bytes())?;
+    write_maybe_lean(&loc.with_extension("json"), json.as_bytes(), lean)?;
     Ok(())
+}
+
+/// Writes `contents` to `path`, skipping the write if they are already there
+/// when the fork's `lean-writes` deviation is on.
+pub fn write_maybe_lean(path: &Path, contents: &[u8], lean: bool) -> CargoResult<()> {
+    if lean {
+        paths::write_if_changed(path, contents)
+    } else {
+        paths::write(path, contents)
+    }
+}
+
+/// Fork (`content-freshness`): records the checksums of a build script's
+/// `rerun-if-changed` paths next to its `output`, for
+/// [`LocalFingerprint::find_stale_item`] to compare on the next build.
+///
+/// A path modified since the script started is recorded without a checksum,
+/// so the script reruns next time: it may have read the old content.
+fn record_build_script_inputs(
+    cache: &StatCache,
+    timestamp: &Path,
+    pkg_root: &Path,
+    output: &Path,
+    rerun_if_changed: &[PathBuf],
+    lean: bool,
+) -> CargoResult<()> {
+    let started = paths::mtime(timestamp)?;
+    let mut info = dep_info::EncodedDepInfo::default();
+    for path in rerun_if_changed {
+        let abs = pkg_root.join(path);
+        let ty = if path.is_relative() {
+            dep_info::DepInfoPathType::PackageRootRelative
+        } else {
+            dep_info::DepInfoPathType::BuildRootRelative
+        };
+        let checksum = content::record(&abs, cache, started);
+        info.files.push((
+            ty,
+            path.clone(),
+            checksum.map(|(len, c)| (len, c.to_string())),
+        ));
+    }
+    let recorded = output.with_file_name(content::BUILD_SCRIPT_INPUTS);
+    write_maybe_lean(&recorded, &info.serialize()?, lean)
 }
 
 /// Prepare for work when a package starts to build
@@ -2067,7 +2428,7 @@ fn _compare_old_fingerprint(
 ) -> CargoResult<FingerprintComparison> {
     let old_fingerprint_short = paths::read(old_hash_path)?;
 
-    let new_hash = new_fingerprint.hash_u64();
+    let new_hash = new_fingerprint.full_hash();
 
     if util::to_hex(new_hash) == old_fingerprint_short && new_fingerprint.fs_status.up_to_date() {
         return Ok(FingerprintComparison::Fresh);
@@ -2079,7 +2440,7 @@ fn _compare_old_fingerprint(
     // Fingerprint can be empty after a failed rebuild (see comment in prepare_target).
     if !old_fingerprint_short.is_empty() {
         debug_assert_eq!(
-            util::to_hex(old_fingerprint.hash_u64()),
+            util::to_hex(old_fingerprint.full_hash()),
             old_fingerprint_short
         );
     }
@@ -2089,8 +2450,25 @@ fn _compare_old_fingerprint(
 }
 
 /// Calculates the fingerprint of a unit thats contains no dep-info files.
-fn pkg_fingerprint(bcx: &BuildContext<'_, '_>, pkg: &Package) -> CargoResult<String> {
+///
+/// With `stat_cache` (fork `content-freshness`), a path package is
+/// fingerprinted by the content of its files instead of the newest mtime.
+fn pkg_fingerprint(
+    bcx: &BuildContext<'_, '_>,
+    pkg: &Package,
+    stat_cache: Option<&StatCache>,
+) -> CargoResult<String> {
     let source_id = pkg.package_id().source_id();
+    if let Some(stat_cache) = stat_cache
+        && source_id.is_path()
+    {
+        let files = crate::sources::path::list_files(pkg, bcx.gctx)?;
+        return Ok(content::package_checksum(
+            pkg.root(),
+            files.into_iter().map(|f| f.into_path_buf()),
+            stat_cache,
+        ));
+    }
     let sources = bcx.packages.sources();
 
     let source = sources
@@ -2103,6 +2481,7 @@ fn pkg_fingerprint(bcx: &BuildContext<'_, '_>, pkg: &Package) -> CargoResult<Str
 fn find_stale_file<I, P>(
     mtime_cache: &mut HashMap<PathBuf, FileTime>,
     checksum_cache: &mut HashMap<PathBuf, Checksum>,
+    stat_cache: Option<&StatCache>,
     reference: &Path,
     paths: I,
     fingerprint: FingerprintMethod,
@@ -2152,6 +2531,41 @@ where
 
                 let path_checksum = match checksum_cache.entry(path_buf) {
                     Entry::Occupied(o) => *o.get(),
+                    Entry::Vacant(v) if file_len == content::DIR_LEN && stat_cache.is_some() => {
+                        // A directory listed by `rerun-if-changed`.
+                        match content::dir_checksum(path, stat_cache.unwrap(), None) {
+                            Ok(Some(checksum)) => *v.insert(checksum),
+                            _ => {
+                                return Some(StaleItem::MissingFile {
+                                    path: path.to_path_buf(),
+                                });
+                            }
+                        }
+                    }
+                    Entry::Vacant(v) if stat_cache.is_some() => {
+                        let Ok(meta) = fs::metadata(&path) else {
+                            return Some(StaleItem::MissingFile {
+                                path: path.to_path_buf(),
+                            });
+                        };
+                        if meta.len() != file_len {
+                            return Some(StaleItem::FileSizeChanged {
+                                path: path.to_path_buf(),
+                                new_size: meta.len(),
+                                old_size: file_len,
+                            });
+                        }
+                        let Ok(checksum) =
+                            stat_cache
+                                .unwrap()
+                                .checksum(path, &meta, prior_checksum.algo())
+                        else {
+                            return Some(StaleItem::UnableToReadFile {
+                                path: path.to_path_buf(),
+                            });
+                        };
+                        *v.insert(checksum)
+                    }
                     Entry::Vacant(v) => {
                         let Ok(current_file_len) = fs::metadata(&path).map(|m| m.len()) else {
                             return Some(StaleItem::FailedToReadMetadata {
