@@ -8,6 +8,11 @@ use crate::prelude::*;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{Project, git, paths, str};
 
+/// Whether units are seeded on this platform. On Windows every object file
+/// records its own absolute path, so nothing passes the path check (until
+/// `portable-paths`); seeding must then leave the build unchanged.
+const SEEDS: bool = !cfg!(windows);
+
 /// Publishes the registry packages the workspace uses:
 ///
 /// - `leaf`: a plain library;
@@ -115,6 +120,19 @@ fn out_dir_of(build: &Path, pkg: &str) -> PathBuf {
 #[cargo_test]
 fn worktree_is_seeded_and_fresh() {
     let (p, wt1) = setup();
+    if !SEEDS {
+        // Every Windows object names its own path (CodeView `S_OBJNAME`, the
+        // PDB path), so no unit is reusable from another checkout.
+        p.cargo("build -v")
+            .cwd(&wt1)
+            .with_stderr_contains(
+                "[NOTE] not seeding: no unit of [..] can be reused ([..]contains a path of the other checkout[..])",
+            )
+            .with_stderr_does_not_contain("[SEEDED][..]")
+            .run();
+        assert_runs(&wt1.join("target/debug"), "2 3", "wt1");
+        return;
+    }
 
     // `leaf`, `gen` (lib, build script, its run) and the build script of
     // `embeds` are seeded. The `embeds` library names wt0's build directory,
@@ -194,6 +212,11 @@ fn disabled_deviation_does_not_seed() {
 fn custom_target_dir_is_seeded() {
     let (p, wt1) = setup();
     let custom = paths::root().join("custom");
+    if !SEEDS {
+        p.cargo("build --target-dir").arg(&custom).cwd(&wt1).run();
+        assert_runs(&custom.join("debug"), "2 3", "custom");
+        return;
+    }
     p.cargo("build --target-dir")
         .arg(&custom)
         .cwd(&wt1)
@@ -223,12 +246,13 @@ fn the_source_is_not_changed() {
     let (p, wt1) = setup();
     let wt0_build = p.root().join("target/debug/build");
     let before = out_dir_of(&wt0_build, "gen");
-    // With the seeding log, so a failure shows why nothing was seeded.
-    p.cargo("build")
-        .cwd(&wt1)
-        .env("CARGO_LOG", "cargo::compiler::seed=debug")
-        .with_stderr_contains("[SEEDED] 6 units from [..]")
-        .run();
+    // With `-v`, so a failure shows why nothing was seeded.
+    let mut build = p.cargo("build -v");
+    build.cwd(&wt1);
+    if SEEDS {
+        build.with_stderr_contains("[SEEDED] 6 units from [..]");
+    }
+    build.run();
     assert_eq!(out_dir_of(&wt0_build, "gen"), before);
     p.cargo("build")
         .with_stderr_data(str![[r#"

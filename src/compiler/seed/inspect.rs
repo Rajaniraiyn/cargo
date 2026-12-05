@@ -94,11 +94,7 @@ impl Needles {
         let mut bytes: Vec<Vec<u8>> = Vec::new();
         for path in paths {
             let Some(s) = path.to_str() else { continue };
-            let mut forms = vec![s.to_string()];
-            if cfg!(windows) {
-                forms.push(s.replace('\\', "/"));
-            }
-            bytes.extend(forms.into_iter().map(String::into_bytes));
+            bytes.extend(spellings_of(s).into_iter().map(String::into_bytes));
         }
         bytes.sort();
         bytes.dedup();
@@ -129,6 +125,33 @@ impl Needles {
     pub fn found_in(&self, data: &[u8]) -> bool {
         self.finders.iter().any(|f| f.find(data).is_some())
     }
+}
+
+/// The ways a path can appear in a file. On Windows: either separator, with
+/// or without the `\\?\` verbatim prefix, and either case of drive letter.
+fn spellings_of(s: &str) -> Vec<String> {
+    let mut forms = vec![s.to_string()];
+    if cfg!(windows) {
+        let plain = s
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| s.to_string());
+        let mut more = Vec::new();
+        for base in [plain.replace('/', "\\"), plain.replace('\\', "/")] {
+            let mut chars = base.chars();
+            if let (Some(drive), Some(':')) = (chars.next(), chars.next())
+                && drive.is_ascii_alphabetic()
+            {
+                let rest = &base[2..];
+                more.push(format!("{}:{rest}", drive.to_ascii_uppercase()));
+                more.push(format!("{}:{rest}", drive.to_ascii_lowercase()));
+            }
+            more.push(base);
+        }
+        forms.extend(more);
+    }
+    forms
 }
 
 /// Decides whether the unit in `dir` (another checkout's
@@ -311,6 +334,17 @@ mod tests {
         assert_eq!(n.finders.len(), 1);
         assert!(n.found_in(b"xx/a/wt0/src"));
         assert!(!n.found_in(b"/a/wt1/src"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings() {
+        let n = Needles::new(&[PathBuf::from(r"\\?\D:\a\wt0")]);
+        assert!(n.found_in(br"x D:\a\wt0\target"));
+        assert!(n.found_in(b"x D:/a/wt0/target"));
+        assert!(n.found_in(br"x d:\a\wt0\target"));
+        let n = Needles::new(&[PathBuf::from("D:/a/wt1")]);
+        assert!(n.found_in(br"D:\a\wt1\target"));
     }
 
     #[test]

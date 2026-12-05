@@ -43,7 +43,7 @@ pub fn find(dir: &Path) -> Option<Checkout> {
         } else {
             return None;
         };
-        Some((dir.to_path_buf(), common))
+        Some((dir.to_path_buf(), paths::normalize_path(&common)))
     })?;
 
     let mut all = Vec::new();
@@ -67,7 +67,8 @@ pub fn find(dir: &Path) -> Option<Checkout> {
                 continue;
             }
             if let Some(top) = dot_git.parent() {
-                all.push(top.to_path_buf());
+                // Git writes `/` on Windows too.
+                all.push(paths::normalize_path(top));
             }
         }
     }
