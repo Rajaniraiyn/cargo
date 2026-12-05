@@ -140,6 +140,9 @@ struct Inner {
 pub struct StatCache {
     path: PathBuf,
     inner: Mutex<Inner>,
+    /// Stats seen by this process before the units that read those files
+    /// started (see [`StatCache::observe`]). Not persisted.
+    observed: Mutex<HashMap<PathBuf, FileStat>>,
 }
 
 const HEADER: &[u8] = b"cargo-fork-stat-cache 1\n";
@@ -149,7 +152,42 @@ impl StatCache {
         StatCache {
             path,
             inner: Mutex::new(Inner::default()),
+            observed: Mutex::new(HashMap::default()),
         }
+    }
+
+    /// Remembers the current stat of `path` (and of everything below it, for
+    /// a directory). Call before the unit that reads it starts.
+    ///
+    /// Off Unix a file's "changed" time is its mtime, so a file whose mtime
+    /// was set into the future (`touch -d`, archives, clock skew) looks as if
+    /// it changed during every build and would never be recorded. If such a
+    /// file's stat is still the one seen before the unit started, it wasn't
+    /// written since: any write sets the mtime to the present.
+    pub fn observe(&self, path: &Path) {
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        let mut observed = self.observed.lock().unwrap();
+        if meta.is_dir() {
+            for entry in walkdir::WalkDir::new(path).into_iter().flatten() {
+                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                    observed.insert(entry.path().to_path_buf(), FileStat::new(&meta));
+                }
+            }
+        } else {
+            observed.insert(path.to_path_buf(), FileStat::new(&meta));
+        }
+    }
+
+    /// Whether `path` changed at or after `started` as far as its stat can
+    /// tell; see [`StatCache::observe`] for the one exception.
+    fn changed_since(&self, path: &Path, stat: &FileStat, started: FileTime) -> bool {
+        if stat.changed() < started {
+            return false;
+        }
+        let in_future = stat.changed() > FileTime::now();
+        !(in_future && self.observed.lock().unwrap().get(path) == Some(stat))
     }
 
     fn with_inner<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
@@ -364,7 +402,7 @@ pub fn record(path: &Path, cache: &StatCache, started: FileTime) -> Option<(u64,
         return Some((DIR_LEN, checksum));
     }
     let stat = FileStat::new(&meta);
-    if stat.changed() >= started {
+    if cache.changed_since(path, &stat, started) {
         debug!("not recording checksum of {path:?}: modified during the build");
         return None;
     }
@@ -388,7 +426,7 @@ pub fn dir_checksum(
         let entry = entry.map_err(io::Error::other)?;
         let meta = fs::symlink_metadata(entry.path())?;
         if let Some(started) = started
-            && FileStat::new(&meta).changed() >= started
+            && cache.changed_since(entry.path(), &FileStat::new(&meta), started)
         {
             debug!(
                 "not recording checksum of {dir:?}: {:?} modified during the build",

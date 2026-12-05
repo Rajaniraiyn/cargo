@@ -84,6 +84,34 @@ fn touch_does_not_rebuild() {
 }
 
 #[cargo_test]
+fn future_mtime_input_is_recorded_when_another_input_changes() {
+    if fork_stock_mode() {
+        return;
+    }
+    let p = bin_with_core();
+    p.change_file(
+        "core1/src/lib.rs",
+        "mod extra; pub fn value() -> u32 { extra::N }",
+    );
+    p.change_file("core1/src/extra.rs", "pub const N: u32 = 1;");
+    p.cargo("build").run();
+    // Off Unix a future mtime looked like a change during every build, so
+    // `lib.rs` was never recorded and `core1` rebuilt every time.
+    set_mtime_in_future(&p.root().join("core1/src/lib.rs"));
+    p.change_file("core1/src/extra.rs", "pub const N: u32 = 2;");
+    p.cargo("build").run();
+    p.process(&p.bin("foo")).with_stdout_data("2\n").run();
+    p.cargo("build -v")
+        .with_stderr_data(str![[r#"
+[FRESH] core1 v0.1.0 ([ROOT]/foo/core1)
+[FRESH] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
 fn stock_mode_touch_rebuilds() {
     let p = bin_with_core();
     p.cargo("build").env("CARGO_FORK_MODE", "stock").run();

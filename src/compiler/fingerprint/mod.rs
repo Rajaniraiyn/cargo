@@ -556,6 +556,7 @@ pub fn prepare_target(
     // Fork (`content-freshness`): a complete current generation is moved aside
     // instead, so a later build can switch back to it (see
     // `content::UnitGenerations`). That also leaves no fingerprint behind.
+    observe_inputs(build_runner, unit, &fingerprint)?;
     if let Some(generations) = unit_generations(build_runner, unit)
         && paths::read(&loc).is_ok_and(|hash| !hash.is_empty())
         && fingerprint.outputs.iter().all(|o| o.exists())
@@ -2326,6 +2327,41 @@ pub fn write_maybe_lean(path: &Path, contents: &[u8], lean: bool) -> CargoResult
 ///
 /// A path modified since the script started is recorded without a checksum,
 /// so the script reruns next time: it may have read the old content.
+/// Fork (`content-freshness`): before a dirty unit runs, remembers the stat of
+/// the inputs it recorded last time, so that inputs with an mtime in the
+/// future can still be recorded after it (see [`StatCache::observe`]).
+fn observe_inputs(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    fingerprint: &Fingerprint,
+) -> CargoResult<()> {
+    let Some(cache) = content_stat_cache(build_runner, unit) else {
+        return Ok(());
+    };
+    let build_root = build_root(build_runner);
+    let ws_root = build_runner.bcx.ws.root();
+    let pkg_root = unit.pkg.root();
+    for local in fingerprint.local.lock().unwrap().iter() {
+        match local {
+            LocalFingerprint::CheckDepInfo { dep_info, .. } => {
+                let dep_info = build_root.join(dep_info);
+                if let Some(info) = parse_dep_info(pkg_root, &build_root, ws_root, &dep_info)? {
+                    for path in info.files.keys() {
+                        cache.observe(path);
+                    }
+                }
+            }
+            LocalFingerprint::RerunIfChanged { paths, .. } => {
+                for path in paths {
+                    cache.observe(&pkg_root.join(path));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn record_build_script_inputs(
     cache: &StatCache,
     timestamp: &Path,
