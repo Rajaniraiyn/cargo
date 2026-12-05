@@ -12,9 +12,7 @@ use std::process::Stdio;
 
 use crate::prelude::*;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{
-    basic_manifest, fork_stock_mode, project, rustc_host, rustc_host_env, str,
-};
+use cargo_test_support::{basic_manifest, project, rustc_host, rustc_host_env, str};
 
 use super::death;
 
@@ -1393,7 +1391,7 @@ fn edition_change_invalidates() {
     );
     // Fork (`content-freshness`): the library is back to edition 2015, which
     // the previous generation was built with, so it is switched back in.
-    let expected = if fork_stock_mode() {
+    let expected = if !crate::fork_freshness::fork_generations() {
         str![[r#"
 [WARNING] Cargo.toml: `edition` is set on library `foo` which is deprecated
 [WARNING] `foo` (manifest) generated 1 warning
@@ -1662,7 +1660,10 @@ LLVM version: 9.0
     assert_eq!(check("nightly2", true), nightly1_name);
     // Should rebuild going back to nightly1. Fork (`content-freshness`): the
     // previous generation, built by nightly1, is switched back in instead.
-    assert_eq!(check("nightly1", !fork_stock_mode()), nightly1_name);
+    assert_eq!(
+        check("nightly1", crate::fork_freshness::fork_generations()),
+        nightly1_name
+    );
 
     let beta1_name = check("beta1", false);
     assert_ne!(beta1_name, nightly1_name);
@@ -1670,7 +1671,10 @@ LLVM version: 9.0
     assert_eq!(check("beta2", false), beta1_name); // same as before
     assert_eq!(check("beta2", true), beta1_name);
     // Should rebuild going back to beta1 (fork: or switch back, see above).
-    assert_eq!(check("beta1", !fork_stock_mode()), beta1_name);
+    assert_eq!(
+        check("beta1", crate::fork_freshness::fork_generations()),
+        beta1_name
+    );
 
     let stable1_name = check("stable1", false);
     assert_ne!(stable1_name, nightly1_name);

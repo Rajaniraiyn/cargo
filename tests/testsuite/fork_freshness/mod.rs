@@ -35,6 +35,15 @@ pub fn reverified(expected: impl IntoData) -> snapbox::Data {
     snapbox::Data::text(kept.concat())
 }
 
+/// Whether path units keep a previous generation to switch back to.
+///
+/// Not on macOS: its dev profile defaults to unpacked split debuginfo, where
+/// the binary points at objects that wouldn't move with it (see
+/// `fingerprint::unit_generations`).
+pub fn fork_generations() -> bool {
+    !fork_stock_mode() && !cfg!(target_os = "macos")
+}
+
 /// A binary `foo` that prints `core::value()`, with `core` a path dependency.
 fn bin_with_core() -> Project {
     project()
@@ -160,7 +169,7 @@ fn explicit_mtime_config_is_respected() {
 
 #[cargo_test]
 fn undo_switches_back_without_compiling() {
-    if fork_stock_mode() {
+    if !fork_generations() {
         return;
     }
     let p = bin_with_core();
@@ -215,7 +224,7 @@ fn undo_switches_back_without_compiling() {
 
 #[cargo_test]
 fn dependent_built_against_other_generation_is_rebuilt() {
-    if fork_stock_mode() {
+    if !fork_generations() {
         return;
     }
     let p = bin_with_core();
@@ -256,7 +265,7 @@ fn dependent_built_against_other_generation_is_rebuilt() {
 
 #[cargo_test]
 fn branch_switch_back_is_fresh() {
-    if fork_stock_mode() {
+    if !fork_generations() {
         return;
     }
     Package::new("dep", "0.1.0")
@@ -514,7 +523,7 @@ fn build_script_without_rerun_if_uses_package_content() {
 
 #[cargo_test]
 fn previous_generation_is_kept_and_cleaned() {
-    if fork_stock_mode() {
+    if !fork_generations() {
         return;
     }
     let p = bin_with_core();
@@ -541,7 +550,7 @@ fn previous_generation_is_kept_and_cleaned() {
 
 #[cargo_test]
 fn interrupted_build_does_not_switch_to_broken_generation() {
-    if fork_stock_mode() {
+    if !fork_generations() {
         return;
     }
     let p = bin_with_core();
