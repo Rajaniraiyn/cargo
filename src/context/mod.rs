@@ -213,6 +213,7 @@ pub struct GlobalContext {
     future_incompat_config: OnceLock<CargoFutureIncompatConfig>,
     net_config: OnceLock<CargoNetConfig>,
     build_config: OnceLock<CargoBuildConfig>,
+    fork: OnceLock<crate::fork::ForkSettings>,
     target_cfgs: OnceLock<Vec<(String, TargetCfgConfig)>>,
     doc_extern_map: OnceLock<RustdocExternMap>,
     progress_config: ProgressConfig,
@@ -342,6 +343,7 @@ impl GlobalContext {
             future_incompat_config: Default::default(),
             net_config: Default::default(),
             build_config: Default::default(),
+            fork: Default::default(),
             target_cfgs: Default::default(),
             doc_extern_map: Default::default(),
             progress_config: ProgressConfig::default(),
@@ -1235,6 +1237,12 @@ impl GlobalContext {
     pub fn build_config(&self) -> CargoResult<&CargoBuildConfig> {
         self.build_config
             .try_borrow_with(|| self.get::<CargoBuildConfig>(["build"]))
+    }
+
+    /// Which of this fork's deviations from stock Cargo are on (the `[fork]` table).
+    pub fn fork(&self) -> CargoResult<&crate::fork::ForkSettings> {
+        self.fork
+            .try_borrow_with(|| crate::fork::ForkSettings::load(self))
     }
 
     pub fn progress_config(&self) -> &ProgressConfig {

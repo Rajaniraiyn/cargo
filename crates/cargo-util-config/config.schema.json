@@ -86,6 +86,16 @@
         "$ref": "#/$defs/EnvConfigValue"
       }
     },
+    "fork": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CargoForkConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "future-incompat-report": {
       "anyOf": [
         {
@@ -803,6 +813,41 @@
           ]
         }
       ]
+    },
+    "CargoForkConfig": {
+      "description": "The `[fork]` table: which of this fork's deviations from stock Cargo are on.\n\nSee `fork/design/deviations.md` in the fork's repository.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "`\"default\"` (default deviations on) or `\"stock\"` (all deviations off).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enable": {
+          "description": "Opt-in deviations to turn on.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringList"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disable": {
+          "description": "Default deviations to turn off.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringList"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     },
     "CargoFutureIncompatConfig": {
       "description": "The `[future-incompat-report]` stable\n\nExample configuration:\n\n```toml\n[future-incompat-report]\nfrequency = \"always\"\n```",
@@ -1666,6 +1711,12 @@
             "null"
           ]
         },
+        "graphics": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "progress": {
           "anyOf": [
             {
@@ -1674,12 +1725,6 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "graphics": {
-          "type": [
-            "boolean",
-            "null"
           ]
         }
       }

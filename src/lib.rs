@@ -165,6 +165,7 @@ pub mod compiler;
 pub use cargo_util_config as config;
 pub mod context;
 pub mod diagnostics;
+pub mod fork;
 pub mod ops;
 pub mod resolver;
 pub mod sources;

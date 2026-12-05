@@ -53,6 +53,7 @@ pub struct Config {
     pub credential_alias: Option<HashMap<String, PathAndArgs>>,
     pub doc: Option<DocConfig>,
     pub env: Option<EnvConfig>,
+    pub fork: Option<CargoForkConfig>,
     pub future_incompat_report: Option<CargoFutureIncompatConfig>,
     pub http: Option<CargoHttpConfig>,
     pub net: Option<CargoNetConfig>,
@@ -200,6 +201,21 @@ pub struct CargoCacheConfig {
     pub auto_clean_frequency: Option<String>,
     /// Settings for cleaning the global cache.
     pub global_clean: Option<GlobalCleanConfig>,
+}
+
+/// The `[fork]` table: which of this fork's deviations from stock Cargo are on.
+///
+/// See `fork/design/deviations.md` in the fork's repository.
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CargoForkConfig {
+    /// `"default"` (default deviations on) or `"stock"` (all deviations off).
+    pub mode: Option<String>,
+    /// Opt-in deviations to turn on.
+    pub enable: Option<StringList>,
+    /// Default deviations to turn off.
+    pub disable: Option<StringList>,
 }
 
 /// Cache cleaning settings from the `cache.global-clean` config table.

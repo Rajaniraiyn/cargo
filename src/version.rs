@@ -87,7 +87,9 @@ pub fn version() -> VersionInfo {
         commit_hash,
         commit_date: option_env_str!("CARGO_COMMIT_DATE").unwrap(),
     });
-    let description = option_env_str!("CFG_VER_DESCRIPTION");
+    // Name the fork, so `cargo -V` shows which cargo is running.
+    let description = option_env_str!("CFG_VER_DESCRIPTION")
+        .or_else(|| Some("fork: https://github.com/Rajaniraiyn/cargo".to_string()));
 
     VersionInfo {
         version,

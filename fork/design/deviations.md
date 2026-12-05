@@ -35,6 +35,10 @@ can be switched off individually, and one switch turns them all off.
 5. **Explicit settings win.** `--target-dir`, `CARGO_TARGET_DIR`, `build.build-dir`,
    profiles and `-j` mean what they mean in stock Cargo; the fork only changes
    defaults.
+   - A custom target dir is still optimized: artifacts appear where the user
+     asked, but are materialized from the shared store by the best method the
+     filesystem allows (reference, clone, link, copy), the way uv fills a
+     virtualenv from its cache.
 6. **The fork's own builds are deterministic.** Same inputs, same outputs, and
    ideally the same regardless of checkout path, because that is what lets
    worktrees share.
@@ -75,7 +79,7 @@ toggling one never mixes artifacts.
 
 ## Registry
 
-Status: **planned**, **in progress**, **done**. Each deviation lists its
+Status: **planned**, **in progress**, **done**. Approaches tried for each, including failed ones, are logged in `attempts/<id>.md`. Each deviation lists its
 verification (see `fork/bench`).
 
 ### Default (opt-out)
