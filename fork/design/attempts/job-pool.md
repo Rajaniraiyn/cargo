@@ -278,3 +278,29 @@ unit's *exclusive* lock never waits. Its unit-lock waits run in job threads
 - `JobState::lock_exclusive` (the upstream `-Zfine-grain-locking` path) is
   not wrapped: it blocks to *take* an exclusive lock, so re-taking the token
   afterwards would be a wait while holding it.
+
+CI run 47572553045 (work-conserving growth, current design). Wall / CPU-s,
+fork vs fork-stock in the same run (stock Cargo in brackets):
+
+| OS | worktrees-parallel: 4 at once | concurrent: 4 commands | concurrent: after leaf edit | warm: check after build | warm: edit core |
+|---|---|---|---|---|---|
+| Linux | **41.1 s / 162** vs 43.5 s / 171 (45.4 / 167) | 14.7 s vs 13.6 s | 3.12 s vs 3.89 s | 3.40 s vs 3.50 s | 2.17 s vs 2.16 s |
+| macOS | 21.7 s / 99 vs 21.9 s / 101 (35.9 / 146) | **25.1 s vs 29.3 s** | 7.88 s vs 6.67 s | 4.56 s vs 4.23 s | 2.87 s vs 3.22 s |
+| Windows | 76.8 s / 289 vs 73.0 s / 279 (79.6 / 282) | 39.6 s vs 37.1 s | 8.61 s vs 9.43 s | 5.02 s vs 5.09 s | 3.86 s vs 3.67 s |
+
+Single-build `warm` steps are now within run-to-run noise on every OS
+(the ±5–15% swings go both ways). On 4-CPU runners the pool can only trim
+CPU-s by a few percent (Linux −6%); the 4-worktree case it targets matters
+more on bigger machines, where stock runs 4 × N jobs. Lock waits are
+unchanged everywhere (they come from directory locks, the `locking`
+deviation's job). Full upstream test suite green on Linux, macOS and Windows
+(CI run 47572556417).
+
+## What remains
+
+- Call `JobState::while_blocked` from `locking`'s unit-lock waits once
+  dev/locking and dev/job-pool are merged.
+- Measure the memory-pressure throttle (needs a memory-limited cgroup).
+- Optionally lower OS priority of background builds (`SCHED_IDLE`,
+  `PRIO_DARWIN_BG`, EcoQoS).
+- Slot weights for SMT / P- and E-cores, and per-unit memory weights.
