@@ -223,3 +223,28 @@ Status: superseded by growing all missing tokens at once
   8.29 s vs 6.73 s fork-stock, "edit core" 5.57 s vs 5.07 s.
 - **Now:** the job queue reports exactly how many tokens it lacks; the feeder
   adds that many (minus free ones already in the pipe) in one step.
+
+CI run 47569610071 (all tokens at once). Wall / CPU-s, fork vs fork-stock in the same run:
+
+| OS | worktrees-parallel: 4 at once | concurrent: build+check+clippy+test | warm: check after build | warm: edit core |
+|---|---|---|---|---|
+| Linux | **30.2 s / 118** vs 32.5 s / 128 | 20.5 s vs 17.9 s | 3.77 s vs 3.74 s | 2.13 s vs 2.27 s |
+| macOS | **44.0 s / 117** vs 49.4 s / 126 | 20.4 s vs 17.8 s | 3.27 s vs 3.04 s | 2.00 s vs 2.55 s |
+| Windows | 76.0 s / 289 vs 73.6 s / 283 | 41.1 s vs 37.8 s | 4.83 s vs 4.61 s | 3.64 s vs 3.35 s |
+
+Stock Cargo in the same run, worktrees-parallel: Linux 35.2 s / 128, macOS
+80.2 s / 187, Windows 79.4 s / 284. Lock waits unchanged (Linux 14 vs 14).
+`concurrent` (4 commands in one checkout) was 13–15% slower on every OS,
+which led to the next entry.
+
+## Growth capped at the fair share (2026-12-06, branch `dev/job-pool`, superseded)
+
+Status: superseded by work-conserving growth
+
+- **Idea:** while others wait, a process doesn't grow past its fair share.
+- **Why it failed:** on a 4-CPU runner with 4 cargo processes the fair share
+  is the base slot alone, so a process could not take a slot that was *free*
+  while others were in a serial phase (one rustc, nothing pending) and had no
+  use for theirs: CPUs idled. `concurrent` 20.5 s vs 17.9 s on Linux.
+- **Now:** free slots can always be taken; the fair share only decides what a
+  process hands back between jobs while others wait.

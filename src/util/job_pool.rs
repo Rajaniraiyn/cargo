@@ -907,9 +907,13 @@ impl Feeder {
         // Grow: for jobs the queue waits to start, or to restore the headroom.
         // The job queue says exactly how many tokens it lacks, so all of them
         // are added at once (timer granularity on Windows is ~15 ms).
-        let room = (target.min(self.plan.cap))
-            .saturating_sub(self.extras.len())
-            .min(self.inventory);
+        // Free slots are always usable (work-conserving); the fair share only
+        // decides what is handed back between jobs when others wait.
+        let room = (self
+            .pressure_cap
+            .map_or(self.plan.cap, |c| c.min(self.plan.cap)))
+        .saturating_sub(self.extras.len())
+        .min(self.inventory);
         let wanted = if self.grew_at.is_none() {
             unmet.saturating_sub(avail)
         } else {
