@@ -1,5 +1,9 @@
 //! Tests for fingerprinting (rebuild detection).
 //!
+//! Fork: these test the mtime method, so every command selects it with
+//! `build.fingerprint = "mtime"` (the default in stock mode). Content
+//! freshness, the fork's default, is tested in `fork_freshness.rs`.
+//!
 //! This must be kept in-sync with `freshness_checksum.rs`
 
 use std::fs::{self, OpenOptions};
@@ -24,6 +28,7 @@ fn modifying_and_moving() {
         .build();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
@@ -32,6 +37,7 @@ fn modifying_and_moving() {
         .run();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
@@ -42,6 +48,7 @@ fn modifying_and_moving() {
 
     p.change_file("src/a.rs", "#[allow(unused)]fn main() {}");
     p.cargo("build -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.0.1 ([ROOT]/foo): the file `src/a.rs` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
@@ -53,6 +60,7 @@ fn modifying_and_moving() {
 
     fs::rename(&p.root().join("src/a.rs"), &p.root().join("src/b.rs")).unwrap();
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_status(101)
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
@@ -75,13 +83,16 @@ fn modify_only_some_files() {
         .build();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
-    p.cargo("test").run();
+    p.cargo("test")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     assert!(p.bin("foo").is_file());
 
@@ -93,6 +104,7 @@ fn modify_only_some_files() {
 
     // Make sure the binary is rebuilt, not the lib
     p.cargo("build -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.0.1 ([ROOT]/foo): the file `src/b.rs` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
@@ -141,6 +153,7 @@ fn rebuild_sub_package_then_while_package() {
         .build();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [LOCKING] 2 packages to highest compatible versions
 [COMPILING] b v0.0.1 ([ROOT]/foo/b)
@@ -156,6 +169,7 @@ fn rebuild_sub_package_then_while_package() {
     p.change_file("b/src/lib.rs", "pub fn b() {}");
 
     p.cargo("build -pb -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [DIRTY] b v0.0.1 ([ROOT]/foo/b): the file `b/src/lib.rs` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] b v0.0.1 ([ROOT]/foo/b)
@@ -171,6 +185,7 @@ fn rebuild_sub_package_then_while_package() {
     );
 
     p.cargo("build -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [FRESH] b v0.0.1 ([ROOT]/foo/b)
 [DIRTY] a v0.0.1 ([ROOT]/foo/a): the dependency `b` was rebuilt ([TIME_DIFF_AFTER_LAST_BUILD])
@@ -192,15 +207,22 @@ fn rebuild_tests_if_lib_changes() {
         .file("tests/foo-test.rs", "extern crate foo;")
         .build();
 
-    p.cargo("build").run();
-    p.cargo("test").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
+    p.cargo("test")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     p.root().move_into_the_past();
     p.build_dir().move_into_the_past();
     p.change_file("src/lib.rs", "");
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
     p.cargo("test -v --test foo-test")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.0.1 ([ROOT]/foo): the dependency `foo` was rebuilt ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
@@ -236,11 +258,14 @@ fn no_rebuild_if_build_artifacts_move_backwards_in_time() {
         .file("a/src/lib.rs", "")
         .build();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     p.root().move_into_the_past();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stdout_data(str![])
         .with_stderr_data(str![[r#"
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
@@ -273,11 +298,14 @@ fn rebuild_if_build_artifacts_move_forward_in_time() {
         .file("a/src/lib.rs", "")
         .build();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     p.root().move_into_the_future();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_LOG", "")
         .with_stdout_data(str![])
         .with_stderr_data(str![[r#"
@@ -323,13 +351,16 @@ fn no_rebuild_when_rename_dir() {
     cargo_test_support::sleep_ms(100);
     fs::write(p.root().join("src/lib.rs"), "").unwrap();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
     let mut new = p.root();
     new.pop();
     new.push("bar");
     fs::rename(p.root(), &new).unwrap();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .cwd(&new)
         .with_stderr_data(str![[r#"
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
@@ -362,6 +393,7 @@ fn update_dependency_mtime_does_not_rebuild() {
         .build();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .env("RUSTFLAGS", "-C linker=cc")
@@ -375,6 +407,7 @@ fn update_dependency_mtime_does_not_rebuild() {
         .run();
     // This does not make new files, but it does update the mtime of the dependency.
     p.cargo("build -p bar")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .env("RUSTFLAGS", "-C linker=cc")
@@ -385,6 +418,7 @@ fn update_dependency_mtime_does_not_rebuild() {
         .run();
     // This should not recompile!
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .env("RUSTFLAGS", "-C linker=cc")
@@ -425,7 +459,9 @@ fn no_rebuild_when_rename_dir_with_workspace_relative_paths() {
         .file("other/file.txt", "hello")
         .build();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     let mut new = p.root();
     new.pop();
@@ -433,6 +469,7 @@ fn no_rebuild_when_rename_dir_with_workspace_relative_paths() {
     fs::rename(p.root(), &new).unwrap();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .cwd(&new)
         .with_stderr_data(str![[r#"
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
@@ -500,10 +537,12 @@ fn fingerprint_cleaner_does_not_rebuild() {
         .build();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .run();
     p.cargo("build --features a")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .with_stderr_data(str![[r#"
@@ -518,6 +557,7 @@ fn fingerprint_cleaner_does_not_rebuild() {
     let timestamp = FileTime::from_system_time(SystemTime::now() - Duration::from_secs(60));
     // This does not make new files, but it does update the mtime.
     p.cargo("build --features a")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .with_stderr_data(str![[r#"
@@ -528,6 +568,7 @@ fn fingerprint_cleaner_does_not_rebuild() {
     fingerprint_cleaner(p.target_debug_dir(), timestamp);
     // This should not recompile!
     p.cargo("build --features a")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .with_stderr_data(str![[r#"
@@ -537,6 +578,7 @@ fn fingerprint_cleaner_does_not_rebuild() {
         .run();
     // But this should be cleaned and so need a rebuild
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .arg("-Zmtime-on-use")
         .masquerade_as_nightly_cargo(&["mtime-on-use"])
         .with_stderr_data(str![[r#"
@@ -578,13 +620,16 @@ fn bust_patched_dep() {
         .file("reg1new/src/lib.rs", "")
         .build();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
     p.root().move_into_the_past();
     p.build_dir().move_into_the_past();
 
     p.change_file("reg1new/src/lib.rs", "// modified");
 
-    p.cargo("build -v").with_stderr_data(str![[r#"
+    p.cargo("build -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime").with_stderr_data(str![[r#"
 [DIRTY] registry1 v0.1.0 ([ROOT]/foo/reg1new): the file `reg1new/src/lib.rs` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] registry1 v0.1.0 ([ROOT]/foo/reg1new)
 [RUNNING] `rustc --crate-name registry1 [..]
@@ -599,6 +644,7 @@ fn bust_patched_dep() {
 "#]]).run();
 
     p.cargo("build -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [FRESH] registry1 v0.1.0 ([ROOT]/foo/reg1new)
 [FRESH] registry2 v0.1.0
@@ -697,6 +743,7 @@ fn rebuild_on_mid_build_file_modification() {
     });
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [COMPILING] proc_macro_dep v0.1.0 ([ROOT]/foo/proc_macro_dep)
 [COMPILING] root v0.1.0 ([ROOT]/foo/root)
@@ -705,7 +752,8 @@ fn rebuild_on_mid_build_file_modification() {
 "#]])
         .run();
 
-    p.cargo("build -v").with_stderr_data(str![[r#"
+    p.cargo("build -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime").with_stderr_data(str![[r#"
 [FRESH] proc_macro_dep v0.1.0 ([ROOT]/foo/proc_macro_dep)
 [DIRTY] root v0.1.0 ([ROOT]/foo/root): the file `root/src/lib.rs` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] root v0.1.0 ([ROOT]/foo/root)
@@ -789,13 +837,18 @@ fn dirty_both_lib_and_test() {
         .file("slib.rs", &slib(2))
         .build();
 
-    p.cargo("generate-lockfile").run();
+    p.cargo("generate-lockfile")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
     p.root().move_into_the_past();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     // 2 != 1
     p.cargo("test --lib")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_status(101)
         .with_stdout_data("...\n[..]doit assert failure[..]\n...")
         .run();
@@ -804,9 +857,13 @@ fn dirty_both_lib_and_test() {
     // Fix the mistake.
     p.change_file("slib.rs", &slib(1));
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
     // This should recompile with the new static lib, and the test should pass.
-    p.cargo("test --lib").run();
+    p.cargo("test --lib")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 }
 
 #[cargo_test]
@@ -832,16 +889,20 @@ fn script_fails_stay_dirty() {
         .file("src/lib.rs", "")
         .build();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
     p.root().move_into_the_past();
     p.build_dir().move_into_the_past();
     p.change_file("helper.rs", r#"pub fn doit() {panic!("Crash!");}"#);
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data("...\n[..]Crash![..]\n...")
         .with_status(101)
         .run();
     // There was a bug where this second call would be "fresh".
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data("...\n[..]Crash![..]\n...")
         .with_status(101)
         .run();
@@ -910,7 +971,9 @@ fn simulated_docker_deps_stay_cached() {
         .file("pathdep/src/lib.rs", "")
         .build();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     let already_zero = {
         // This happens on HFS with 1-second timestamp resolution,
@@ -956,6 +1019,7 @@ fn simulated_docker_deps_stay_cached() {
         println!("already zero");
         // If it was already truncated, then everything stays fresh.
         p.cargo("build -v")
+            .env("CARGO_BUILD_FINGERPRINT", "mtime")
             .with_stderr_data(
                 str![[r#"
 [FRESH] pathdep [..]
@@ -982,6 +1046,7 @@ fn simulated_docker_deps_stay_cached() {
         // in it. It differs between builds because one has nsec=0 and the other
         // likely has a nonzero nsec. Hence, the rebuild.
         p.cargo("build -v")
+            .env("CARGO_BUILD_FINGERPRINT", "mtime")
             .with_stderr_data(
                 str![[r#"
 [FRESH] regdep [..]
@@ -1046,7 +1111,9 @@ fn rename_with_path_deps() {
         .file("a/b/src/lib.rs", "pub fn foo() { }");
     let p = p.build();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     // Now rename the root directory and rerun `cargo run`. Not only should we
     // not build anything but we also shouldn't crash.
@@ -1057,6 +1124,7 @@ fn rename_with_path_deps() {
     fs::rename(p.root(), &new).unwrap();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .cwd(&new)
         .with_stderr_data(str![[r#"
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
@@ -1123,12 +1191,15 @@ fn move_target_directory_with_path_deps() {
     let mut parent = p.root();
     parent.pop();
 
-    p.cargo("build").run();
+    p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
 
     let new_target = p.root().join("target2");
     fs::rename(p.root().join("target"), &new_target).unwrap();
 
     p.cargo("build")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_TARGET_DIR", &new_target)
         .with_stderr_data(str![[r#"
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
@@ -1161,7 +1232,9 @@ fn verify_source_before_recompile() {
         .file("src/lib.rs", "")
         .build();
 
-    p.cargo("vendor --respect-source-config").run();
+    p.cargo("vendor --respect-source-config")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
+        .run();
     p.change_file(
         ".cargo/config.toml",
         r#"
@@ -1174,6 +1247,7 @@ fn verify_source_before_recompile() {
     );
     // Sanity check: vendoring works correctly.
     p.cargo("check --verbose")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [CHECKING] bar v0.1.0
 [RUNNING] `rustc --crate-name bar [..] [ROOT]/foo/vendor/bar/src/lib.rs [..]
@@ -1190,6 +1264,7 @@ fn verify_source_before_recompile() {
     );
     // Should ignore modified sources without any recompile.
     p.cargo("check --verbose")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [FRESH] bar v0.1.0
 [FRESH] foo v0.1.0 ([ROOT]/foo)
@@ -1203,6 +1278,7 @@ fn verify_source_before_recompile() {
     // Cargo should refuse to build because of checksum verification failure.
     // Cargo shouldn't recompile dependency `bar`.
     p.cargo("check --verbose")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("RUSTFLAGS", "-W warnings")
         .with_status(101)
         .with_stderr_data(str![[r#"
@@ -1226,6 +1302,7 @@ fn skip_mtime_check_in_selected_cargo_home_subdirs() {
     let project_root = p.root();
     let cargo_home = project_root.parent().unwrap().parent().unwrap();
     p.cargo("check -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_HOME", &cargo_home)
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.5.0 ([ROOT]/cargo_home/registry/foo)
@@ -1236,6 +1313,7 @@ fn skip_mtime_check_in_selected_cargo_home_subdirs() {
         .run();
     p.change_file("src/lib.rs", "illegal syntax");
     p.cargo("check -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_HOME", &cargo_home)
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.5.0 ([ROOT]/cargo_home/registry/foo)
@@ -1255,6 +1333,7 @@ fn use_mtime_cache_in_cargo_home() {
     let project_root = p.root();
     let cargo_home = project_root.parent().unwrap();
     p.cargo("check -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_HOME", &cargo_home)
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.5.0 ([ROOT]/cargo_home/foo)
@@ -1265,6 +1344,7 @@ fn use_mtime_cache_in_cargo_home() {
         .run();
     p.change_file("src/lib.rs", "illegal syntax");
     p.cargo("check -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_HOME", &cargo_home)
         .with_status(101)
         .with_stderr_data(str![[r#"
@@ -1291,6 +1371,7 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
         .build();
 
     p.cargo("check")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_INCREMENTAL", "1")
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
@@ -1305,6 +1386,7 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
 
     // The first one is expected to rerun build script
     p.cargo("check -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_INCREMENTAL", "1")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.0.1 ([ROOT]/foo): the file `touch-me` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
@@ -1318,6 +1400,7 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
 
     // subsequent cargo check gets stuck...
     p.cargo("check -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_INCREMENTAL", "1")
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.0.1 ([ROOT]/foo)
@@ -1327,6 +1410,7 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
         .run();
 
     p.cargo("check -v")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_INCREMENTAL", "1")
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.0.1 ([ROOT]/foo)
@@ -1384,6 +1468,7 @@ fn symlink_to_package() {
         .symlink_dir("bar1", "bar")
         .build();
     p.cargo("check")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [LOCKING] 1 package to highest compatible version
 [CHECKING] bar v1.0.0 ([ROOT]/foo/bar)
@@ -1397,6 +1482,7 @@ fn symlink_to_package() {
     p.symlink("bar2", "bar");
     // FIXME: This is not rebuilding when it should.
     p.cargo("check")
+        .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_data(str![[r#"
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
