@@ -143,7 +143,10 @@ impl FakeRustup {
             .env("FAKE_LOG", self.log_path())
             .env(
                 "FAKE_SYSROOT",
-                self.root.join("home/toolchains/fake-toolchain"),
+                self.root
+                    .join("home")
+                    .join("toolchains")
+                    .join("fake-toolchain"),
             )
             .env("REAL_RUSTC", real_rustc);
         execs
@@ -180,7 +183,10 @@ fn fast_rustc_skips_the_proxy() {
         assert!(
             line.contains(&format!(
                 "path0={}",
-                home.join("toolchains/fake-toolchain/bin").display()
+                home.join("toolchains")
+                    .join("fake-toolchain")
+                    .join("bin")
+                    .display()
             )),
             "{line}"
         );
@@ -254,7 +260,7 @@ fn fast_rustc_ignores_what_is_not_rustup() {
 fn fast_rustc_toolchain_override_is_not_changed() {
     // Which toolchain runs is whatever the proxy says, not what Cargo guesses.
     let fake = FakeRustup::new();
-    let other = fake.root.join("home/toolchains/other");
+    let other = fake.root.join("home").join("toolchains").join("other");
     let exe = std::env::consts::EXE_SUFFIX;
     fs::create_dir_all(other.join("bin")).unwrap();
     fs::copy(
@@ -374,12 +380,14 @@ fn rustc_info_is_not_shared_with_a_custom_rustc_or_wrapper() {
         .at("a")
         .file("src/main.rs", "fn main() {}")
         .build();
+    // Building the wrapper is itself a (shared) build.
+    let wrapper = crate::utils::tools::echo_wrapper();
+    fs::remove_dir_all(paths::cargo_home().join(".fork")).ok();
     a.cargo("build")
         .env("CARGO_FORK_MODE", "default")
         .env("RUSTC", "rustc")
         .run();
     assert!(shared_cache_files().is_empty());
-    let wrapper = crate::utils::tools::echo_wrapper();
     a.cargo("build --target-dir other")
         .env("CARGO_FORK_MODE", "default")
         .env("RUSTC_WRAPPER", wrapper)
