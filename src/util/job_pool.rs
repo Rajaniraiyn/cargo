@@ -24,14 +24,18 @@
 //! * The implicit token (cargo's own first job) is backed by a *base* slot if
 //!   one is free when the build starts. If none is, cargo still runs one job,
 //!   like a `make` sub-process does.
-//! * It *grows* (takes a slot, adds a token) when the local jobserver is empty
-//!   and either the job queue has jobs waiting for tokens, or a probe shows a
-//!   rustc wants more threads (a token added on spec was consumed at once).
-//!   Probes back off exponentially while nobody consumes them.
-//! * It *shrinks* (takes a token back, releases the slot) when a token has sat
-//!   unused in the local jobserver for [`IDLE`], or when it holds more than its
-//!   share and other processes are waiting. The job queue also hands back free
-//!   tokens between jobs when asked ([`JobPool::try_yield`]).
+//! * It *grows* (takes a slot, adds a token) when the job queue has jobs
+//!   waiting for tokens, and, while jobs run and no other process waits, to
+//!   keep [`HEADROOM`] free tokens in the local jobserver so a rustc that wants
+//!   more LLVM threads gets them at once.
+//! * It *shrinks* (takes a token back, releases the slot) when free tokens
+//!   beyond the headroom sit unused for [`IDLE`]; when other processes wait it
+//!   keeps no headroom and gives free tokens back after [`IDLE_CONTENDED`]. The
+//!   job queue also hands back free tokens between jobs when this process holds
+//!   more than its share ([`JobPool::try_yield`]).
+//! * It reads the level of the local jobserver every [`WATCH`] while jobs run.
+//!   That is a cheap `FIONREAD` on its own pipe; waiting for the machine pool
+//!   never polls (see below).
 //!
 //! # Waiting
 //!
@@ -99,18 +103,22 @@ pub const CLASS_ENV: &str = "CARGO_FORK_JOB_CLASS";
 const DIR_NAME: &str = ".fork-job-pool";
 /// How many processes can announce themselves at once (others still use slots).
 const MAX_MEMBERS: usize = 32;
-/// A token unused in the local jobserver for this long is returned to the pool.
+/// Free tokens kept in the local jobserver while jobs run and nobody else
+/// waits, so a rustc that wants more LLVM threads gets them at once.
+const HEADROOM: usize = 2;
+/// Free tokens beyond the headroom unused this long go back to the pool.
 const IDLE: Duration = Duration::from_millis(50);
+/// When others wait, free tokens unused this long go back to the pool.
+const IDLE_CONTENDED: Duration = Duration::from_millis(5);
+/// How often the level of the local jobserver is checked while jobs run.
+/// This only reads this process's pipe; waiting for the machine pool never polls.
+const WATCH: Duration = Duration::from_millis(10);
 /// How often a waiting process rescans every slot, besides its blocking wait.
 const RESCAN: Duration = Duration::from_millis(100);
-/// How often the fair share is recomputed.
+/// How often the fair share and the waiters are recomputed.
 const POLICY_PERIOD: Duration = Duration::from_millis(250);
 /// How often memory pressure is checked.
 const PRESSURE_PERIOD: Duration = Duration::from_secs(1);
-/// How long after adding a speculative token we check if it was consumed.
-const PROBE_CHECK: Duration = Duration::from_millis(2);
-const PROBE_MIN_BACKOFF: Duration = Duration::from_millis(5);
-const PROBE_MAX_BACKOFF: Duration = Duration::from_millis(200);
 /// How long to wait for the job queue to pick up a token we just added.
 const GROW_SETTLE: Duration = Duration::from_millis(1);
 /// The longest the feeder sleeps without anything to do.
@@ -558,13 +566,6 @@ impl Drop for JobPool {
     }
 }
 
-struct Probe {
-    next: Instant,
-    backoff: Duration,
-    /// When to check whether the speculative token was consumed.
-    check_at: Option<Instant>,
-}
-
 /// The feeder thread's state.
 struct Feeder {
     plan: JobPoolPlan,
@@ -591,7 +592,8 @@ struct Feeder {
     pressure_cap: Option<usize>,
     next_pressure: Instant,
     idle_since: Option<Instant>,
-    probe: Probe,
+    /// Whether other processes are waiting for slots.
+    contended: bool,
     grew_at: Option<Instant>,
     next_rescan: Instant,
 }
@@ -628,11 +630,7 @@ impl Feeder {
             pressure_cap: None,
             next_pressure: now,
             idle_since: None,
-            probe: Probe {
-                next: now,
-                backoff: PROBE_MIN_BACKOFF,
-                check_at: None,
-            },
+            contended: false,
             grew_at: None,
             next_rescan: now,
         }
@@ -653,6 +651,7 @@ impl Feeder {
                     self.spare.push((i, f));
                 }
                 Ok(Msg::Reclaimed) => {
+                    tracing::trace!("job pool: reclaimed, extras {}", self.extras.len());
                     self.reclaim_outstanding = false;
                     self.inventory += 1;
                     self.extras.pop();
@@ -813,20 +812,14 @@ impl Feeder {
     fn timeout(&self, now: Instant) -> Duration {
         let mut deadline = now + MAX_SLEEP;
         let mut at = |t: Instant| deadline = deadline.min(t);
-        if let Some(t) = self.probe.check_at {
-            at(t);
-        }
         if let Some(t) = self.grew_at {
             at(t + GROW_SETTLE);
-        }
-        if let Some(t) = self.idle_since {
-            at(t + IDLE);
         }
         if self.wait_lock.is_some() {
             at(self.next_rescan);
         }
-        if self.shared.active.load(Ordering::Relaxed) > 0 && self.probe.check_at.is_none() {
-            at(self.probe.next);
+        if self.shared.active.load(Ordering::Relaxed) > 0 || self.idle_since.is_some() {
+            at(now + WATCH);
         }
         if !self.extras.is_empty() {
             at(self.next_policy);
@@ -864,6 +857,7 @@ impl Feeder {
             } else {
                 self.census()
             };
+            self.contended = census.fg_waiting + census.bg_waiting > 0;
             self.target = target_extras(
                 self.plan.class,
                 self.plan.cap,
@@ -880,54 +874,41 @@ impl Feeder {
         let avail = self.client.available()?;
         let unmet = self.shared.unmet.load(Ordering::Relaxed);
         let active = self.shared.active.load(Ordering::Relaxed);
-
-        if let Some(at) = self.probe.check_at {
-            if now >= at {
-                self.probe.check_at = None;
-                if avail == 0 {
-                    // Someone took it: there is demand, keep growing.
-                    self.probe.backoff = PROBE_MIN_BACKOFF;
-                    self.probe.next = now;
-                } else {
-                    self.probe.backoff = (self.probe.backoff * 2).min(PROBE_MAX_BACKOFF);
-                    self.probe.next = now + self.probe.backoff;
-                }
-            }
-        }
         if self.grew_at.is_some_and(|t| now >= t + GROW_SETTLE) {
             self.grew_at = None;
         }
+        // Free tokens to keep: some headroom while jobs run, unless others wait.
+        let headroom = if active > 0 && !self.contended && self.pressure_cap.is_none() {
+            HEADROOM
+        } else {
+            0
+        };
 
-        // Shrink: give back tokens nobody uses, or that are over our share.
-        if avail > 0 {
-            self.idle_since.get_or_insert(now);
+        // Shrink: give back free tokens beyond the headroom, or over our share.
+        if avail > headroom || (avail > 0 && over > 0) {
+            let since = *self.idle_since.get_or_insert(now);
+            let wait = if self.contended || over > 0 || active == 0 {
+                IDLE_CONTENDED
+            } else {
+                IDLE
+            };
+            if now >= since + wait && !self.reclaim_outstanding && !self.extras.is_empty() {
+                tracing::trace!("job pool: reclaim (avail {avail}, over {over})");
+                if let Some(r) = &self.reclaimer {
+                    r.request_token();
+                    self.reclaim_outstanding = true;
+                }
+                self.idle_since = None;
+            }
         } else {
             self.idle_since = None;
         }
-        let idle = self.idle_since.is_some_and(|t| now >= t + IDLE);
-        if avail > 0
-            && !self.reclaim_outstanding
-            && !self.extras.is_empty()
-            && (over > 0 || idle)
-            && self.probe.check_at.is_none()
-        {
-            if let Some(r) = &self.reclaimer {
-                r.request_token();
-                self.reclaim_outstanding = true;
-            }
-            self.idle_since = None;
-        }
 
-        // Grow.
+        // Grow: for jobs the queue waits to start, or to restore the headroom.
         let room = self.extras.len() < target.min(self.plan.cap) && self.inventory > 0;
-        let wants = unmet > 0 && self.grew_at.is_none();
-        let probing = active > 0
-            && unmet == 0
-            && now >= self.probe.next
-            && self.probe.check_at.is_none()
-            && self.pressure_cap.is_none();
+        let wants = unmet > 0 && avail == 0 && self.grew_at.is_none();
         let mut waiting = false;
-        if avail == 0 && room && (wants || probing) {
+        if room && (wants || avail < headroom) {
             let slot = match self.spare.pop() {
                 Some(s) => Some(s),
                 None => self.scan()?,
@@ -938,21 +919,16 @@ impl Feeder {
                     self.inventory -= 1;
                     self.client.release_raw()?;
                     self.grew_at = Some(now);
-                    if !wants {
-                        self.probe.check_at = Some(now + PROBE_CHECK);
-                    }
+                    tracing::trace!(
+                        "job pool: grow to {} (unmet {unmet}, avail {avail})",
+                        self.extras.len()
+                    );
                 }
                 None if wants => {
                     waiting = true;
-                    if now >= self.next_rescan {
-                        self.next_rescan = now + RESCAN;
-                    }
                     self.spawn_waiter()?;
                 }
-                None => {
-                    self.probe.backoff = (self.probe.backoff * 2).min(PROBE_MAX_BACKOFF);
-                    self.probe.next = now + self.probe.backoff;
-                }
+                None => {}
             }
         } else if unmet > 0 && room && self.wait_lock.is_some() {
             waiting = true; // still waiting; the token was not used yet
@@ -963,17 +939,8 @@ impl Feeder {
         if unmet == 0 || !room {
             self.spare.clear();
         }
-
-        // Push every deadline that has passed without action into the future,
-        // so the feeder never spins.
-        if self.probe.check_at.is_none() && now >= self.probe.next {
-            self.probe.next = now + self.probe.backoff;
-        }
         if now >= self.next_rescan {
             self.next_rescan = now + RESCAN;
-        }
-        if self.idle_since.is_some_and(|t| now >= t + IDLE) {
-            self.idle_since = Some(now);
         }
         Ok(())
     }
@@ -1196,15 +1163,15 @@ mod tests {
         pool.update(1, 3);
         let toks: Vec<_> = (0..3).map(|_| client.acquire().unwrap()).collect();
         drop(toks);
-        pool.update(1, 0);
-        // The tokens now sit unused, so the slots go back to the pool.
+        // Nothing runs any more, so the unused tokens give their slots back.
+        pool.update(0, 0);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let held = (0..4)
                 .filter(|i| is_held(&dir.join(format!("slot-{i}"))))
                 .count();
-            if held <= 2 {
-                break; // base slot plus at most a probe token
+            if held <= 1 {
+                break; // the base slot
             }
             assert!(Instant::now() < deadline, "slots not returned: {held}");
             thread::sleep(Duration::from_millis(20));
