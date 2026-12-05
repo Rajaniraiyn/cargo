@@ -196,7 +196,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 .bcx
                 .unit_graph
                 .keys()
-                .filter(|unit| super::unit_locks::is_locked(unit))
+                .filter(|unit| super::unit_locks::is_snapshotted(unit))
                 .map(|unit| {
                     let name = format!("`{}` ({})", unit.pkg.name(), self.files().unit_hash(unit));
                     (self.files().build_unit_lock(unit), name)

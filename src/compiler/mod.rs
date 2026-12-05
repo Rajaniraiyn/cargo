@@ -292,7 +292,7 @@ fn compile<'gctx>(
         if let Some(locks) = build_runner.unit_locks.clone()
             && job.freshness().is_dirty()
             && let Some(reuse) = reuse
-            && unit_locks::is_locked(unit)
+            && unit_locks::is_single_flight(unit)
         {
             let path = build_runner.files().build_unit_lock(unit);
             let stamp = locks.record_dirty(&path)?;

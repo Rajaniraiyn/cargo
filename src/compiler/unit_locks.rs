@@ -134,12 +134,18 @@ const MAX_BACKOFF: Duration = Duration::from_millis(500);
 /// The directory in `<build-dir>/<profile>` where upgrade waiters register.
 const WAITERS_DIR: &str = ".cargo-lock-waiters";
 
-/// Whether `unit` gets its own lock.
+/// Whether `unit` is locked shared for the snapshot. Doc tests have no
+/// outputs.
+pub fn is_snapshotted(unit: &Unit) -> bool {
+    !unit.mode.is_doc_test()
+}
+
+/// Whether a dirty `unit` is built under the single-flight protocol.
 ///
 /// Doc units write into the artifact directory, which `cargo doc` locks
-/// exclusively, and they share one fingerprint directory per package, so a
-/// per-unit lock would not even be per unit. Doc tests have no outputs.
-pub fn is_locked(unit: &Unit) -> bool {
+/// exclusively, and the doc units of one package share a unit directory
+/// (and so a lock file), so they are only held shared for the whole command.
+pub fn is_single_flight(unit: &Unit) -> bool {
     !unit.mode.is_doc() && !unit.mode.is_doc_test()
 }
 
