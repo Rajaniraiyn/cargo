@@ -200,7 +200,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .acquire_package_cache_lock(CacheLockMode::Shared)?;
         let mut queue = JobQueue::new(self.bcx);
         self.lto = super::lto::generate(self.bcx)?;
+        // Must be checked before `prepare_units` creates the build directories.
+        let seed_kinds = super::seed::pending(self.bcx);
         self.prepare_units()?;
+        super::seed::seed(&self, &seed_kinds);
         self.prepare()?;
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;

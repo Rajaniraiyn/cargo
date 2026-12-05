@@ -1,0 +1,323 @@
+//! Deciding whether a unit built in another checkout can be used here.
+//!
+//! A unit is copied only if Cargo would judge the copy exactly as a unit built
+//! here, and if what it contains would be the same. So it must not mention the
+//! other checkout or its build directory anywhere, with two exceptions that
+//! are rewritten while copying:
+//!
+//! - a build-script run's `run/root-output` (the old `OUT_DIR`), and the old
+//!   `OUT_DIR` in `run/stdout` and `run/stderr`. Cargo relocates these itself
+//!   when a build directory moves; here they are rewritten so the copy looks
+//!   like it was built here.
+//! - rustc's `.d` files next to a compiled unit. Cargo reads them once, right
+//!   after rustc runs, so they are only rewritten for tidiness. Every source
+//!   they list must be in `CARGO_HOME`, or generated in the build directory.
+//!
+//! A build script's `OUT_DIR` files are checked like everything else: a C
+//! object compiled into it names its own path. Split paths in debuginfo are
+//! caught by also looking for `<hash>/out`, the unit's own directory.
+
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use memchr::memmem::Finder;
+
+use crate::compiler::Unit;
+use crate::util::materialize::FileKind;
+
+/// Why a unit isn't seeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    /// The other checkout hasn't built it.
+    Missing,
+    /// It exists here already.
+    Present,
+    /// A dependency isn't seeded.
+    Dependency,
+    /// A build is writing it.
+    Busy,
+    /// It wasn't finished, or isn't understood.
+    Incomplete,
+    /// It contains a symbolic link.
+    Link,
+    /// It names a path of the other checkout.
+    MentionsCheckout,
+    /// rustc read a file that is not in `CARGO_HOME`.
+    ReadsOutside,
+}
+
+impl Skip {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Skip::Missing => "not built in the other checkout",
+            Skip::Present => "already built here",
+            Skip::Dependency => "depends on a unit that is not seeded",
+            Skip::Busy => "being built in the other checkout",
+            Skip::Incomplete => "incomplete in the other checkout",
+            Skip::Link => "contains a symbolic link",
+            Skip::MentionsCheckout => "contains a path of the other checkout",
+            Skip::ReadsOutside => "reads files outside CARGO_HOME",
+        }
+    }
+}
+
+/// What to do with a file of a unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Treatment {
+    Materialize(FileKind),
+    /// `run/root-output`: write this build's `OUT_DIR`.
+    RootOutput,
+    /// `run/stdout`, `run/stderr`: replace the old `OUT_DIR`.
+    ScriptOutput,
+    /// rustc's `.d`: replace the old build root.
+    DepInfo,
+}
+
+/// A unit that can be seeded: its files, relative to the unit's directory.
+#[derive(Debug)]
+pub struct Inspected {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<(PathBuf, Treatment)>,
+    /// A build script run's `OUT_DIR` in the other checkout.
+    pub old_out_dir: Option<Vec<u8>>,
+}
+
+/// Byte strings that must not appear in a seeded unit.
+pub struct Needles {
+    finders: Vec<Finder<'static>>,
+}
+
+impl Needles {
+    /// Looks for each of `paths`. A path that starts with another is redundant.
+    pub fn new(paths: &[PathBuf]) -> Needles {
+        let mut bytes: Vec<Vec<u8>> = Vec::new();
+        for path in paths {
+            let Some(s) = path.to_str() else { continue };
+            let mut forms = vec![s.to_string()];
+            if cfg!(windows) {
+                forms.push(s.replace('\\', "/"));
+            }
+            bytes.extend(forms.into_iter().map(String::into_bytes));
+        }
+        bytes.sort();
+        bytes.dedup();
+        let kept: Vec<Vec<u8>> = bytes
+            .iter()
+            .filter(|b| !b.is_empty())
+            .filter(|b| {
+                !bytes
+                    .iter()
+                    .any(|other| other.len() < b.len() && !other.is_empty() && b.starts_with(other))
+            })
+            .cloned()
+            .collect();
+        Needles {
+            finders: kept
+                .into_iter()
+                .map(|b| Finder::new(&b).into_owned())
+                .collect(),
+        }
+    }
+
+    fn with(&self, extra: &[Vec<u8>]) -> Needles {
+        let mut finders = self.finders.clone();
+        finders.extend(extra.iter().map(|b| Finder::new(b).into_owned()));
+        Needles { finders }
+    }
+
+    pub fn found_in(&self, data: &[u8]) -> bool {
+        self.finders.iter().any(|f| f.find(data).is_some())
+    }
+}
+
+/// Decides whether the unit in `dir` (another checkout's
+/// `build/<pkg>/<hash>`) can be seeded. `Err` only for I/O errors.
+pub fn inspect(
+    dir: &Path,
+    unit: &Unit,
+    needles: &Needles,
+    pinned_roots: &[PathBuf],
+    generated_roots: &[PathBuf],
+) -> io::Result<Result<Inspected, Skip>> {
+    let is_run = unit.mode.is_run_custom_build();
+    let mut dirs = Vec::new();
+    let mut found = Vec::new();
+    if !walk(dir, Path::new(""), &mut dirs, &mut found)? {
+        return Ok(Err(Skip::Link));
+    }
+    if !fingerprint_complete(&dir.join("fingerprint"))? {
+        return Ok(Err(Skip::Incomplete));
+    }
+
+    let mut old_out_dir = None;
+    let mut needles_here = None;
+    if is_run {
+        let Ok(old) = fs::read(dir.join("run/root-output")) else {
+            return Ok(Err(Skip::Incomplete));
+        };
+        if old.is_empty() || !dir.join("run/stdout").is_file() {
+            return Ok(Err(Skip::Incomplete));
+        }
+        // Debuginfo can split a path; the end, with the unit's hash, stays whole.
+        let hash = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let tails = [format!("{hash}/out"), format!("{hash}\\out")]
+            .map(String::into_bytes)
+            .to_vec();
+        needles_here = Some(needles.with(&tails));
+        old_out_dir = Some(old);
+    }
+    let needles = needles_here.as_ref().unwrap_or(needles);
+
+    let mut files = Vec::new();
+    for rel in found {
+        let path = dir.join(&rel);
+        let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let in_run = rel.starts_with("run");
+        let in_out = rel.starts_with("out");
+        let treatment =
+            if is_run && in_run && name == "root-output" && rel.components().count() == 2 {
+                Treatment::RootOutput
+            } else if is_run && in_run && (name == "stdout" || name == "stderr") {
+                let data = fs::read(&path)?;
+                let old = old_out_dir.as_deref().unwrap_or_default();
+                let rest = super::replace_all(&data, old, b"");
+                if needles.found_in(&rest) {
+                    return Ok(Err(Skip::MentionsCheckout));
+                }
+                Treatment::ScriptOutput
+            } else if !is_run && in_out && name.ends_with(".d") {
+                let text = fs::read_to_string(&path)?;
+                if !sources_pinned(&text, pinned_roots, generated_roots) {
+                    return Ok(Err(Skip::ReadsOutside));
+                }
+                Treatment::DepInfo
+            } else {
+                let data = fs::read(&path)?;
+                if needles.found_in(&data) {
+                    return Ok(Err(Skip::MentionsCheckout));
+                }
+                let immutable =
+                    !is_run && in_out && (name.ends_with(".rlib") || name.ends_with(".rmeta"));
+                Treatment::Materialize(if immutable {
+                    FileKind::Immutable
+                } else {
+                    FileKind::Mutable
+                })
+            };
+        files.push((rel, treatment));
+    }
+    Ok(Ok(Inspected {
+        dirs,
+        files,
+        old_out_dir,
+    }))
+}
+
+/// Lists the files and directories below `dir`. `false` if there is a
+/// symbolic link or anything else that is not a file or directory.
+fn walk(
+    root: &Path,
+    rel: &Path,
+    dirs: &mut Vec<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) -> io::Result<bool> {
+    let mut entries: Vec<_> = fs::read_dir(root.join(rel))?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        // The per-unit lock belongs to the build directory it is in.
+        if rel.as_os_str().is_empty() && name == ".lock" {
+            continue;
+        }
+        let rel = rel.join(&name);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            dirs.push(rel.clone());
+            if !walk(root, &rel, dirs, files)? {
+                return Ok(false);
+            }
+        } else if kind.is_file() {
+            files.push(rel);
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Cargo empties a unit's fingerprint hash file before it builds the unit, so
+/// an empty one means the unit wasn't finished.
+fn fingerprint_complete(dir: &Path) -> io::Result<bool> {
+    let mut hashes = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        if name.contains('.') || name.starts_with("dep-") || name.starts_with("output-") {
+            continue;
+        }
+        if entry.metadata()?.len() == 0 {
+            return Ok(false);
+        }
+        hashes += 1;
+    }
+    Ok(hashes > 0)
+}
+
+/// Whether every source in a rustc `.d` file is in `CARGO_HOME` or generated in
+/// the other build directory. rustc writes an empty rule for each source.
+fn sources_pinned(text: &str, pinned_roots: &[PathBuf], generated_roots: &[PathBuf]) -> bool {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_suffix(':'))
+        .all(|source| {
+            let source = normalize(Path::new(&source.replace("\\ ", " ")));
+            pinned_roots
+                .iter()
+                .chain(generated_roots)
+                .any(|root| source.starts_with(root))
+        })
+}
+
+/// Resolves `..` lexically (`include!("../x")` leaves it in the path).
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needles_drop_longer_paths() {
+        let n = Needles::new(&[PathBuf::from("/a/wt0"), PathBuf::from("/a/wt0/target")]);
+        assert_eq!(n.finders.len(), 1);
+        assert!(n.found_in(b"xx/a/wt0/src"));
+        assert!(!n.found_in(b"/a/wt1/src"));
+    }
+
+    #[test]
+    fn dep_info_sources() {
+        let home = [PathBuf::from("/h/registry/src")];
+        let gen_ = [PathBuf::from("/wt0/target")];
+        let ok = "/wt0/target/debug/build/a/1/out/liba.rlib: /h/registry/src/a/lib.rs\n\n\
+                  /h/registry/src/a/lib.rs:\n/wt0/target/debug/build/a/2/out/gen.rs:\n\
+                  # env-dep:OUT_DIR=/wt0/target\n";
+        assert!(sources_pinned(ok, &home, &gen_));
+        let bad = "x: y\n\n/h/registry/src/a/../../../../wt0/src/x.rs:\n";
+        assert!(!sources_pinned(bad, &home, &gen_));
+    }
+}

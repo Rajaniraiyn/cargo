@@ -46,6 +46,7 @@ mod lto;
 mod output_depinfo;
 mod output_sbom;
 pub mod rustdoc;
+mod seed;
 pub mod standard_lib;
 pub mod timings;
 pub(crate) mod trim_paths;
