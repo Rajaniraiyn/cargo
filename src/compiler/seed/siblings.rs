@@ -112,3 +112,51 @@ fn common_dir(gitdir: &Path) -> PathBuf {
 fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sorted(paths: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out: Vec<_> = paths.iter().map(|p| canonical(p)).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn finds_the_main_worktree_and_linked_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        fs::create_dir_all(&main).unwrap();
+        let repo = git2::Repository::init(&main).unwrap();
+        fs::write(main.join("Cargo.toml"), "").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("Cargo.toml")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("a", "a@b.c").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "x", &tree, &[])
+            .unwrap();
+        let wt1 = tmp.path().join("wt1");
+        let wt2 = tmp.path().join("wt2");
+        repo.worktree("wt1", &wt1, None).unwrap();
+        repo.worktree("wt2", &wt2, None).unwrap();
+        let dot_git = fs::read_to_string(wt1.join(".git")).unwrap();
+        let gitdir = read_gitdir_file(&wt1.join(".git"));
+        let commondir = gitdir
+            .as_ref()
+            .map(|g| fs::read_to_string(g.join("commondir")));
+
+        let found = find(&wt1.join("sub")).expect("wt1 is a checkout");
+        let debug = format!("{found:?} .git={dot_git:?} commondir={commondir:?}");
+        assert_eq!(canonical(&found.root), canonical(&wt1), "{debug}");
+        assert_eq!(
+            sorted(&found.others),
+            sorted(&[main.clone(), wt2.clone()]),
+            "{debug}"
+        );
+
+        let found = find(&main).expect("main is a checkout");
+        assert_eq!(sorted(&found.others), sorted(&[wt1, wt2]), "{found:?}");
+    }
+}

@@ -81,6 +81,7 @@ pub fn pending(bcx: &BuildContext<'_, '_>) -> Vec<CompileKind> {
         })
         .collect();
     kinds.sort();
+    tracing::debug!("empty build dirs under {}: {kinds:?}", root.display());
     kinds
 }
 

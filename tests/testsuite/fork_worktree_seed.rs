@@ -223,7 +223,12 @@ fn the_source_is_not_changed() {
     let (p, wt1) = setup();
     let wt0_build = p.root().join("target/debug/build");
     let before = out_dir_of(&wt0_build, "gen");
-    p.cargo("build").cwd(&wt1).run();
+    // With the seeding log, so a failure shows why nothing was seeded.
+    p.cargo("build")
+        .cwd(&wt1)
+        .env("CARGO_LOG", "cargo::compiler::seed=debug")
+        .with_stderr_contains("[SEEDED] 6 units from [..]")
+        .run();
     assert_eq!(out_dir_of(&wt0_build, "gen"), before);
     p.cargo("build")
         .with_stderr_data(str![[r#"
