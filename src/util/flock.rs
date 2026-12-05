@@ -245,9 +245,14 @@ impl Filesystem {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
         let (path, f) = self.open(path.as_ref(), &opts, true)?;
-        acquire(gctx, msg, &path, &|| imp::try_lock_exclusive(&f), &|| {
-            imp::lock_exclusive(&f)
-        })?;
+        acquire(
+            gctx,
+            msg,
+            &path,
+            &|| imp::try_lock_exclusive(&f),
+            &|| imp::lock_exclusive(&f),
+            &|| imp::unlock(&f),
+        )?;
         Ok(FileLock { f: Some(f), path })
     }
 
@@ -288,9 +293,14 @@ impl Filesystem {
         P: AsRef<Path>,
     {
         let (path, f) = self.open(path.as_ref(), &OpenOptions::new().read(true), false)?;
-        acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {
-            imp::lock_shared(&f)
-        })?;
+        acquire(
+            gctx,
+            msg,
+            &path,
+            &|| imp::try_lock_shared(&f),
+            &|| imp::lock_shared(&f),
+            &|| imp::unlock(&f),
+        )?;
         Ok(FileLock { f: Some(f), path })
     }
 
@@ -308,9 +318,14 @@ impl Filesystem {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
         let (path, f) = self.open(path.as_ref(), &opts, true)?;
-        acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {
-            imp::lock_shared(&f)
-        })?;
+        acquire(
+            gctx,
+            msg,
+            &path,
+            &|| imp::try_lock_shared(&f),
+            &|| imp::lock_shared(&f),
+            &|| imp::unlock(&f),
+        )?;
         Ok(FileLock { f: Some(f), path })
     }
 
@@ -419,6 +434,7 @@ fn acquire(
     path: &Path,
     lock_try: &dyn Fn() -> Result<(), TryLockError>,
     lock_block: &dyn Fn() -> io::Result<()>,
+    unlock: &dyn Fn() -> io::Result<()>,
 ) -> CargoResult<()> {
     // Ensure `shell` is not already in use,
     // regardless of whether we hit contention or not
@@ -436,7 +452,10 @@ fn acquire(
     gctx.shell()
         .status_with_color("Blocking", &msg, &style::NOTE)?;
 
-    lock_block().with_context(|| format!("failed to lock file: {}", path.display()))?;
+    // With the `job-pool` deviation, a jobserver token inherited from `make` is
+    // lent back while blocked (cargo#6747); otherwise this is just `lock_block`.
+    crate::util::job_pool::block_without_token(gctx, lock_try, lock_block, unlock)
+        .with_context(|| format!("failed to lock file: {}", path.display()))?;
     Ok(())
 }
 

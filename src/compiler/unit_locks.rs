@@ -465,7 +465,9 @@ impl UnitLocks {
                     state.blocking(format!("waiting for file lock on build unit {}", lock.name));
                     announced = true;
                 }
-                lock.shared()?;
+                // Holding nothing on this unit; the token is back before we
+                // try for the exclusive lock again (see `JobState::while_blocked`).
+                state.while_blocked(|| lock.shared())??;
             }
             if built_elsewhere()? {
                 return Ok(Decision::Reuse);
@@ -498,7 +500,15 @@ impl UnitLocks {
                     return Err(self.give_up(&lock.name));
                 }
             }
-            std::thread::sleep(backoff);
+            if registered.is_some() {
+                // A noticeable wait: lend this job's jobserver token (and its
+                // machine-wide pool slot) to whoever can use it. It is taken
+                // back before the next exclusive try, so a job never holds a
+                // unit exclusively while waiting for a slot.
+                state.while_blocked(|| std::thread::sleep(backoff))?;
+            } else {
+                std::thread::sleep(backoff);
+            }
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }

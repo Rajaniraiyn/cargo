@@ -563,8 +563,7 @@ pub fn prepare_target(
     observe_inputs(build_runner, unit, &fingerprint)?;
     let truncated_by_job =
         build_runner.unit_locks.is_some() && crate::compiler::unit_locks::is_single_flight(unit);
-    if !truncated_by_job
-        && let Some(stash) = GenerationStash::new(build_runner, unit, &fingerprint)
+    if !truncated_by_job && let Some(stash) = GenerationStash::new(build_runner, unit, &fingerprint)
     {
         stash.run();
     }
