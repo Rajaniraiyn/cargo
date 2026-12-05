@@ -207,9 +207,8 @@ impl ForkSettings {
         let disable = parse(disable, "disable");
         if stock {
             if !enable.is_empty() {
-                warnings.push(
-                    "`fork.enable` is ignored because `fork.mode` is `stock`".to_string(),
-                );
+                warnings
+                    .push("`fork.enable` is ignored because `fork.mode` is `stock`".to_string());
             }
             return (
                 ForkSettings {
@@ -252,8 +251,16 @@ impl ForkSettings {
             return Some("stock mode".to_string());
         }
         let default = ForkSettings::default();
-        let on: Vec<_> = self.enabled.difference(&default.enabled).map(|d| format!("+{d}")).collect();
-        let off: Vec<_> = default.enabled.difference(&self.enabled).map(|d| format!("-{d}")).collect();
+        let on: Vec<_> = self
+            .enabled
+            .difference(&default.enabled)
+            .map(|d| format!("+{d}"))
+            .collect();
+        let off: Vec<_> = default
+            .enabled
+            .difference(&self.enabled)
+            .map(|d| format!("-{d}"))
+            .collect();
         let changes: Vec<_> = on.into_iter().chain(off).collect();
         (!changes.is_empty()).then(|| changes.join(" "))
     }
