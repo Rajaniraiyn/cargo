@@ -150,7 +150,8 @@ jobs:
             # fork-stock is the same binary with every deviation off; it must match upstream exactly.
             args+=(--cargo "fork=$fork" --cargo "fork-stock=$fork" --variant-env "fork-stock:CARGO_FORK_MODE=stock")
             if [[ "${{ matrix.scenario }}" == identity ]]; then
-              args+=(--cargo "upstream=$upstream")
+              # Built twice to find artifacts that aren't reproducible at all (e.g. MSVC link output).
+              args+=(--cargo "upstream=$upstream" --cargo "upstream-again=$upstream")
             fi
           fi
           python -I fork/bench/bench.py "${args[@]}"
@@ -160,7 +161,8 @@ jobs:
           cd "$RUNNER_TEMP/bench/results"
           set +e
           out=$(python -I "$GITHUB_WORKSPACE/fork/bench/bench.py" identity \
-            "$SHARD-${{ matrix.project }}-upstream-manifest.json" "$SHARD-${{ matrix.project }}-fork-stock-manifest.json")
+            "$SHARD-${{ matrix.project }}-upstream-manifest.json" "$SHARD-${{ matrix.project }}-fork-stock-manifest.json" \
+            --noise "$SHARD-${{ matrix.project }}-upstream-manifest.json" "$SHARD-${{ matrix.project }}-upstream-again-manifest.json")
           status=$?
           echo "$out"
           printf '### Artifact identity: %s\n```\n%s\n```\n' "$SHARD" "$out" >> "$GITHUB_STEP_SUMMARY"
