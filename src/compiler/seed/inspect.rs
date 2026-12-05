@@ -331,7 +331,8 @@ mod tests {
     #[test]
     fn needles_drop_longer_paths() {
         let n = Needles::new(&[PathBuf::from("/a/wt0"), PathBuf::from("/a/wt0/target")]);
-        assert_eq!(n.finders.len(), 1);
+        // One spelling per separator on Windows; the longer path is dropped.
+        assert_eq!(n.finders.len(), if cfg!(windows) { 2 } else { 1 });
         assert!(n.found_in(b"xx/a/wt0/src"));
         assert!(!n.found_in(b"/a/wt1/src"));
     }
