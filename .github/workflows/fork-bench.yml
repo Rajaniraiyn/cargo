@@ -5,7 +5,9 @@
 # the same hardware; shared runners are noisy, so read wall times as relative.
 # Bytes written, disk use and artifact identity do not depend on the runner.
 # `fork-stock` is the fork with every deviation off (fork/design/deviations.md);
-# the identity shard fails unless it matches stock Cargo byte for byte.
+# the identity shard fails unless it matches upstream Cargo built from the
+# commit this ref branched from, byte for byte. `stock` is the released Cargo
+# from rustup, for comparison with what users run today.
 name: Fork benchmarks
 
 on:
@@ -76,6 +78,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # to find where this ref branched from upstream
       - run: rustup update stable --no-self-update && rustup default stable
       - uses: actions/cache@v4
         with:
@@ -83,13 +87,27 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
+            upstream-target
           key: fork-build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: fork-build-${{ runner.os }}-
-      - run: cargo build --release --locked
+      - name: Build the fork
+        run: cargo build --release --locked
+      # Upstream Cargo at the commit this ref branched from: the baseline that
+      # `fork.mode = "stock"` must match byte for byte (same Cargo version).
+      - name: Build upstream at the merge base
+        run: |
+          base=$(git merge-base HEAD origin/master)
+          echo "upstream base: $base"
+          git worktree add -q ../upstream "$base"
+          cargo build --release --locked --manifest-path ../upstream/Cargo.toml --target-dir upstream-target
+          mkdir dist
+          exe="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          cp "target/release/cargo$exe" "dist/cargo$exe"
+          cp "upstream-target/release/cargo$exe" "dist/cargo-upstream$exe"
       - uses: actions/upload-artifact@v4
         with:
           name: fork-cargo-${{ matrix.os }}
-          path: target/release/cargo${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: dist
           retention-days: 7
 
   bench:
@@ -125,10 +143,15 @@ jobs:
           args=(run -p "${{ matrix.project }}" -s "${{ matrix.scenario }}" --root "$ROOT" --run-id "$SHARD"
                 --repeat "${{ inputs.repeat }}" --worktrees "${{ inputs.worktrees }}" --min-free-gb 2)
           if [[ "${{ inputs.compare }}" == true ]]; then
-            fork="$RUNNER_TEMP/fork/cargo${{ runner.os == 'Windows' && '.exe' || '' }}"
-            chmod +x "$fork"
-            # fork-stock runs the same binary with every deviation off; it must match stock exactly.
+            exe="${{ runner.os == 'Windows' && '.exe' || '' }}"
+            fork="$RUNNER_TEMP/fork/cargo$exe"
+            upstream="$RUNNER_TEMP/fork/cargo-upstream$exe"
+            chmod +x "$fork" "$upstream"
+            # fork-stock is the same binary with every deviation off; it must match upstream exactly.
             args+=(--cargo "fork=$fork" --cargo "fork-stock=$fork" --variant-env "fork-stock:CARGO_FORK_MODE=stock")
+            if [[ "${{ matrix.scenario }}" == identity ]]; then
+              args+=(--cargo "upstream=$upstream")
+            fi
           fi
           python -I fork/bench/bench.py "${args[@]}"
       - name: Check compiled output is identical
@@ -137,7 +160,7 @@ jobs:
           cd "$RUNNER_TEMP/bench/results"
           set +e
           out=$(python -I "$GITHUB_WORKSPACE/fork/bench/bench.py" identity \
-            "$SHARD-${{ matrix.project }}-stock-manifest.json" "$SHARD-${{ matrix.project }}-fork-stock-manifest.json")
+            "$SHARD-${{ matrix.project }}-upstream-manifest.json" "$SHARD-${{ matrix.project }}-fork-stock-manifest.json")
           status=$?
           echo "$out"
           printf '### Artifact identity: %s\n```\n%s\n```\n' "$SHARD" "$out" >> "$GITHUB_STEP_SUMMARY"
