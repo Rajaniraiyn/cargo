@@ -226,8 +226,12 @@ fn walk(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name();
-        // The per-unit lock belongs to the build directory it is in.
-        if rel.as_os_str().is_empty() && name == ".lock" {
+        // The per-unit lock belongs to the build directory it is in, and the
+        // previous generation kept for undo (`content-freshness`) is only
+        // useful there.
+        if rel.as_os_str().is_empty()
+            && (name == ".lock" || name == "fork-prev" || name == "fork-swap")
+        {
             continue;
         }
         let rel = rel.join(&name);

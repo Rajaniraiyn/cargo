@@ -17,9 +17,12 @@
 //!   Cargo itself relocates: a build script's `OUT_DIR` in `run/stdout` and
 //!   `run/root-output`, and rustc's `.d` files, which are rewritten.
 //!
-//! Workspace members and path dependencies are never copied: with mtime-based
-//! freshness, a source file that differs between the checkouts but is older
-//! than the copied unit would make a stale unit look fresh.
+//! Workspace members and path dependencies are never copied. With mtime-based
+//! freshness (`build.fingerprint = "mtime"`, or `content-freshness` off), a
+//! source file that differs between the checkouts but is older than the copied
+//! unit would make a stale unit look fresh. With content freshness that hazard
+//! is gone, but their artifacts name the checkout (debuginfo, rmeta source
+//! paths), so they would fail the path check anyway until `portable-paths`.
 //!
 //! The other checkout's build directory is locked (shared) while it is read,
 //! so a half-written unit is never copied. Units are staged next to the
