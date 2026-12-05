@@ -134,6 +134,8 @@ jobs:
       CARGO_PUBLIC_NETWORK_TESTS: 1
       CARGO_TEST_REQUIRE_EXTERNAL_TOOLS: 1
     strategy:
+      # TEMP (dev/freshness): see every OS; revert before merging.
+      fail-fast: false
       matrix:
         include:
         - name: Linux x86_64 stable
