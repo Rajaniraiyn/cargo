@@ -118,7 +118,39 @@ Filesystem matrix the fork must handle itself, with runtime probing and fallback
 | ext4, NTFS, tmpfs | no | yes (NTFS too) | Hardlinks share mtime/inode → fingerprint by content, never write store files in place |
 | NFS / SMB / overlayfs / across devices | no | often no | Copy (`copy_file_range` where possible); locks unreliable |
 
-## 5. Direction (adaptive and output-preserving)
+## 5. Requirements that GC-based designs miss
+
+- **Disk stays bounded while everything is active.** huacnlee's fork, mr-boxington and
+  cargo-gc all reclaim space *after* work goes idle. That does nothing for 15 or 100
+  worktrees that are all actively building. Space has to be bounded when files are
+  written:
+  - an identical file is stored once and linked from every user;
+  - a byte budget is enforced as the store is written;
+  - scratch that only matters during a build (e.g. incremental session copies) stays
+    out of long-lived storage.
+
+  Target: N worktrees on nearly the same commit cost little more than one, with no
+  sweeper running.
+- **SSD wear is a cost.** A write-then-delete cycle burns drive endurance even when
+  net disk use looks fine, and CoW filesystems amplify rewrites. Bytes written is
+  therefore a primary metric next to time and disk used. Preferred order:
+  1. don't produce it (cache hit);
+  2. don't copy it (link or clone);
+  3. don't rewrite what didn't change (skip identical writes, fingerprints,
+     incremental state);
+  4. only then delete.
+- **Adaptive, not just probed.** Probing the filesystem once is the easy part.
+  Each stage also adapts to load: how many threads and on which cores (P/E,
+  SMT, cgroup quotas), memory pressure, I/O-bound vs CPU-bound phases, foreground
+  vs background commands, and how many other cargo processes are running.
+- **Opt-in presets for trade-offs.** Output-changing knobs ship as named, opt-in
+  presets. Examples: no debuginfo for dependencies, an opt-level for dependencies,
+  Cranelift for local crates, `hint-mostly-unused`, trim-paths. Each must be
+  verified not to break compilation, and the fingerprint must account for it.
+- **Ignored and rejected upstream proposals are in scope.** A maintainer's "not now"
+  is not a "no" for this fork.
+
+## 6. Direction (adaptive and output-preserving)
 
 1. **Storage.** A three-tier unit store:
    - global and immutable for registry/git units, keyed by unit hash + rustc digest + host;
@@ -154,7 +186,7 @@ Filesystem matrix the fork must handle itself, with runtime probing and fallback
 7. **Explainability.** `cargo explain`-style reporting of why each unit was rebuilt or missed.
 8. **Later.** Test-result replay (opt-in) and a remote cache backend.
 
-## 6. Measure first
+## 7. Measure first
 
 Before any change, a benchmark harness in `fork/bench/`:
 - **Projects:** small (ripgrep), medium (cargo itself), large workspace (zed / nushell or similar), heavy build scripts (one with ring/openssl-sys or similar).
