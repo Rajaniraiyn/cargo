@@ -4,6 +4,8 @@
 # Both cargos run on the same runner in the same job, so they are compared on
 # the same hardware; shared runners are noisy, so read wall times as relative.
 # Bytes written, disk use and artifact identity do not depend on the runner.
+# `fork-stock` is the fork with every deviation off (fork/design/deviations.md);
+# the identity shard fails unless it matches stock Cargo byte for byte.
 name: Fork benchmarks
 
 on:
@@ -125,7 +127,8 @@ jobs:
           if [[ "${{ inputs.compare }}" == true ]]; then
             fork="$RUNNER_TEMP/fork/cargo${{ runner.os == 'Windows' && '.exe' || '' }}"
             chmod +x "$fork"
-            args+=(--cargo "fork=$fork")
+            # fork-stock runs the same binary with every deviation off; it must match stock exactly.
+            args+=(--cargo "fork=$fork" --cargo "fork-stock=$fork" --variant-env "fork-stock:CARGO_FORK_MODE=stock")
           fi
           python -I fork/bench/bench.py "${args[@]}"
       - name: Check compiled output is identical
@@ -134,7 +137,7 @@ jobs:
           cd "$RUNNER_TEMP/bench/results"
           set +e
           out=$(python -I "$GITHUB_WORKSPACE/fork/bench/bench.py" identity \
-            "$SHARD-${{ matrix.project }}-stock-manifest.json" "$SHARD-${{ matrix.project }}-fork-manifest.json")
+            "$SHARD-${{ matrix.project }}-stock-manifest.json" "$SHARD-${{ matrix.project }}-fork-stock-manifest.json")
           status=$?
           echo "$out"
           printf '### Artifact identity: %s\n```\n%s\n```\n' "$SHARD" "$out" >> "$GITHUB_STEP_SUMMARY"

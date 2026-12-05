@@ -304,6 +304,7 @@ class Bench:
     toolchain_bin: Path
     variant: str
     cargo: Path
+    variant_env: dict
     project: Project
     out: object
     keep: bool
@@ -332,6 +333,7 @@ class Bench:
         )
         if self.jobs:
             env["CARGO_BUILD_JOBS"] = str(self.jobs)
+        env.update(self.variant_env)
         return env
 
     def warm_home(self) -> Path:
@@ -539,7 +541,7 @@ def load_projects() -> dict[str, Project]:
     return {name: Project(name=name, **cfg) for name, cfg in data.items()}
 
 
-def environment_record(toolchain_bin: Path, variants: dict[str, Path], root: Path) -> dict:
+def environment_record(toolchain_bin: Path, variants: dict[str, Path], variant_env: dict, root: Path) -> dict:
     cpu = platform.processor()
     if Path("/proc/cpuinfo").exists():
         cpu = next((l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines()
@@ -552,6 +554,7 @@ def environment_record(toolchain_bin: Path, variants: dict[str, Path], root: Pat
         "runner": os.environ.get("RUNNER_NAME"), "fs": fs_type(root),
         "rustc": sh(toolchain_bin / f"rustc{EXE}", "-vV").strip(),
         "cargo": {k: sh(v, "-V").strip() for k, v in variants.items()},
+        "variant_env": variant_env,
     }
 
 
@@ -563,6 +566,13 @@ def cmd_run(args):
     for v in args.cargo:
         label, _, path = v.partition("=")
         variants[label] = Path(path).resolve()
+    variant_env: dict[str, dict[str, str]] = {}
+    for v in args.variant_env:
+        label, _, kv = v.partition(":")
+        key, _, value = kv.partition("=")
+        if label not in variants or not key:
+            raise SystemExit(f"--variant-env {v!r}: expected LABEL:KEY=VALUE for a known --cargo label")
+        variant_env.setdefault(label, {})[key] = value
     scenarios = SCENARIOS if args.scenarios == "all" else args.scenarios.split(",")
     unknown = set(scenarios) - set(SCENARIOS)
     if unknown:
@@ -572,12 +582,13 @@ def cmd_run(args):
     (root / "work" / run_id).mkdir(parents=True, exist_ok=True)
     results = root / "results" / f"{run_id}.jsonl"
     with results.open("w") as out:
-        out.write(json.dumps(environment_record(toolchain_bin, variants, root)) + "\n")
+        out.write(json.dumps(environment_record(toolchain_bin, variants, variant_env, root)) + "\n")
         for pname in args.projects.split(","):
             for rep in range(args.repeat):
                 for label, cargo in variants.items():  # interleave variants so drift hits both
                     print(f"{pname} / {label} (repeat {rep + 1}/{args.repeat})", file=sys.stderr)
                     b = Bench(root=root, run_id=run_id, toolchain_bin=toolchain_bin, variant=label, cargo=cargo,
+                              variant_env=variant_env.get(label, {}),
                               project=projects[pname], out=out, keep=args.keep, min_free_gb=args.min_free_gb,
                               jobs=args.jobs, worktrees=args.worktrees, repeat_index=rep)
                     for s in scenarios:
@@ -663,6 +674,8 @@ def main():
     run.add_argument("-s", "--scenarios", default="cold,warm", help=f"comma-separated, or all: {','.join(SCENARIOS)}")
     run.add_argument("--cargo", action="append", default=[], metavar="LABEL=PATH",
                      help="extra cargo binary to compare against the toolchain's (repeatable)")
+    run.add_argument("--variant-env", action="append", default=[], metavar="LABEL:KEY=VALUE",
+                     help="environment variable for one variant, e.g. fork-stock:CARGO_FORK_MODE=stock")
     run.add_argument("--toolchain-bin", help="directory with rustc/rustdoc/cargo-clippy (default: rustup's)")
     run.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=f"work and results directory ({DEFAULT_ROOT})")
     run.add_argument("--run-id", help="name for the results file (default: a timestamp)")

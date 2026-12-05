@@ -1,0 +1,122 @@
+# Deviations from stock Cargo
+
+This fork does not try to produce byte-identical output to stock Cargo. Much
+upstream speed work is held back to preserve exact output, nightly-only status
+or conservative defaults, and none of that is a goal here. What *is* a goal is
+that nothing a user relies on breaks.
+
+So every difference from stock Cargo is a named **deviation** with a tier. Each
+can be switched off individually, and one switch turns them all off.
+
+## What must match stock Cargo (in every mode)
+
+1. **Program behaviour.** The user's own profile settings are honoured as
+   written:
+   - `cfg`s, `debug_assertions`, overflow checks;
+   - panic strategy, features, opt-level, LTO.
+
+   Defaults never change what the program does at runtime.
+2. **No new build failures.** Build scripts and proc macros see the same
+   environment. In particular `RUSTC_BOOTSTRAP` never reaches a build script,
+   because crates like proc-macro2 and anyhow probe for nightly features.
+3. **Debugging works.**
+   - Debuggers find sources and can set breakpoints.
+   - Backtraces have file:line.
+   - `cargo run` / `test` binaries behave the same under gdb, lldb and VS Code.
+4. **Interfaces.** These stay compatible with stock Cargo:
+   - command-line flags and exit codes;
+   - `Cargo.toml`, config files and `Cargo.lock`;
+   - `--message-format=json` and `cargo metadata`;
+   - where final artifacts appear (`target/<profile>/…`);
+   - the environment given to build scripts and tests (`CARGO_MANIFEST_DIR`,
+     `OUT_DIR`, `CARGO_BIN_EXE_*`, …).
+
+   rust-analyzer, IDEs, cargo-nextest and other subcommands keep working.
+5. **Explicit settings win.** `--target-dir`, `CARGO_TARGET_DIR`, `build.build-dir`,
+   profiles and `-j` mean what they mean in stock Cargo; the fork only changes
+   defaults.
+6. **The fork's own builds are deterministic.** Same inputs, same outputs, and
+   ideally the same regardless of checkout path, because that is what lets
+   worktrees share.
+
+## What does not need to match
+
+- Bytes of artifacts: rlib/rmeta/binary contents, symbol hashes and `-C metadata`.
+- Where intermediates live: the build-dir layout, caches and the store.
+- Path strings inside debuginfo, as long as debuggers still resolve them (item 3).
+- Incremental-compilation internals.
+- Which version of an unstable rustc feature is used, as long as items 1–3 hold.
+
+## Tiers
+
+| Tier | Default | Meaning |
+|---|---|---|
+| **default** | on; opt-out | Keeps items 1–6. Includes nightly or unfinished upstream features once the fork has completed and tested them. |
+| **opt-in** | off | Can change program behaviour or debugging (e.g. dependency opt-level, Cranelift), or can break some builds (feature unification). Offered as named presets. |
+| **stock** | — | `fork.mode = "stock"`: all deviations off. Must be byte-identical to stock Cargo of the same version; CI checks this. |
+
+## Switches (proposed)
+
+```toml
+# .cargo/config.toml, or ~/.cargo/config.toml
+[fork]
+mode = "default"            # or "stock"
+disable = ["shared-store"]  # opt out of individual default deviations
+enable = ["fast-deps"]      # opt in to individual opt-in deviations
+```
+
+Environment equivalents are `CARGO_FORK_MODE`, `CARGO_FORK_DISABLE` and
+`CARGO_FORK_ENABLE` (comma-separated). `cargo -V` shows the fork version and any
+non-default deviation set. `cargo fork status`, or a similar command, lists every
+deviation, its state and why.
+
+Deviations that change artifacts are part of the fingerprint and cache keys, so
+toggling one never mixes artifacts.
+
+## Registry
+
+Status: **planned**, **in progress**, **done**. Each deviation lists its
+verification (see `fork/bench`).
+
+### Default (opt-out)
+
+| ID | What changes vs stock | Basis | Status |
+|---|---|---|---|
+| `job-pool` | Every cargo process on the machine shares one memory-aware job pool; foreground commands go first; slots are released while waiting on locks | kache, mr-boxington; cargo#6747, #12912 | planned |
+| `scheduling` | Longest-remaining-path scheduling from recorded unit timings; O(1) dispatch | cargo#7396, #7437; Ada's study | planned |
+| `locking` | Deadlock-free per-unit locks; `check` never waits on `build` | `-Zfine-grain-locking` + fix for #17508; huacnlee | planned |
+| `content-freshness` | Freshness by content hash with a stat cache, so undo, branch switches and new worktrees don't rebuild | `-Zchecksum-freshness`; Zig/ccache manifests | planned |
+| `early-cutoff` | Dependents aren't rebuilt when a dependency's metadata is unchanged | cargo#17439; rust#154724 | planned |
+| `shared-store` | Dependencies are built once per machine in a content-addressed store and used in place; workspace units are keyed by content across worktrees; byte budget enforced at write time | cargo#5931 / PR #17512; ranger-ross prototypes; kache; huacnlee | planned |
+| `portable-paths` | Paths in artifacts are remapped so units are identical across checkouts (needed for `shared-store`); debuggers get source mapping | trim-paths, `-Zremap-cwd-prefix` | planned; must keep item 3 |
+| `build-dir` | Intermediates default to a per-repository directory outside the worktree; `target/` keeps final artifacts | cargo#16147; `{cargo-cache-home}` templates | planned |
+| `lean-writes` | Unchanged fingerprints, dep-info and build-script output aren't rewritten; no mtime-only rewrites; reflink-first copies; no fsync on scratch | cargo `write_if_changed`; SSD-wear measurements | planned |
+| `embed-metadata` | `-Cembed-metadata=no` (5–35% smaller target) | cargo#17533 (in FCP) | planned |
+| `nightly-debuginfo` | Dev profile `debug = line-tables-only` for dependencies, as upstream nightly does (#17518) | upstream nightly | planned; check item 3 |
+| `fetch` | Overlapped, parallel download, extract and compile; index prefetch | cargo#15997, #15934, #15676 | planned |
+| `fast-rustc` | Real rustc resolved once (no rustup proxy per call); `rustc -vV` probe cached across workspaces | PR #10998, PR #17283 | planned |
+| `gc` | Automatic GC of build dirs and the store within a budget, never touching units in use | cargo#17524, #13136; huacnlee; cargo-gc | planned |
+| `install-reuse` | `cargo install` reuses the shared store; `install a b c` builds in parallel | cargo#13259, #9741 | planned |
+
+### Opt-in (presets)
+
+| ID | What changes | Risk |
+|---|---|---|
+| `lean-deps` | No debuginfo for dependencies | Can't step into dependencies |
+| `ci` | Incremental off; no dependency debuginfo; test binaries stripped | Debugging |
+| `fast-deps` | Dependencies at `opt-level = 1`; host-only units (proc macros, build scripts) stay at opt-level 0 | UB- or timing-sensitive code can behave differently |
+| `hint-unused` | `hint-mostly-unused` for a curated list of huge crates | Slower if the crate is mostly used |
+| `cranelift-local` | Cranelift for workspace crates, LLVM fallback for a deny-list | Unsupported intrinsics trap at runtime |
+| `unify` | Workspace-wide feature unification | Mutually exclusive features break |
+| `dedupe-deps` | Resolver prefers versions already in the graph, so fewer duplicate crates compile | `Cargo.lock` differs from stock resolution |
+| `hot-patch` | Dev builds patch the running binary's changed functions via jump stubs instead of relinking | Research; dev builds only |
+
+## Verification
+
+| Check | What it proves |
+|---|---|
+| **stock identity** | `fork.mode = "stock"` vs stock Cargo, byte for byte (`fork/bench` `identity` scenario) |
+| **path independence** | Fork default builds of one commit at two different paths are identical, so sharing is sound |
+| **behaviour** | Projects' own test suites pass under the fork defaults; Cargo's test suite passes |
+| **debugging** | Breakpoints and backtraces resolve to source under gdb/lldb, in each tier |
+| **fork footprint** | Dependency count, build time, binary size and install time of the fork itself are tracked per release |

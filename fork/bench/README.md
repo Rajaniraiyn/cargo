@@ -20,7 +20,7 @@ with the same rustc (`rustup which rustc`, or `--toolchain-bin`), with
 
 | Scenario | Steps |
 |---|---|
-| `identity` | Non-incremental `build --all-targets` at a fixed path with a fixed `CARGO_HOME`, then every artifact is hashed. `identity` compares two variants. |
+| `identity` | Non-incremental `build --all-targets` at a fixed path with a fixed `CARGO_HOME`, then every artifact is hashed. `identity` compares two variants, e.g. stock against the fork in stock mode (`--variant-env fork-stock:CARGO_FORK_MODE=stock`). |
 | `cold` | `fetch` and `build` with an empty `CARGO_HOME` and target dir |
 | `warm` | Build with an empty target dir, no-op build, edit and undo in a leaf crate and in a core crate, then `check`, `clippy` and `test --no-run` after the build |
 | `branch` | Build, switch to an older revision, switch back |
