@@ -161,6 +161,30 @@ Status: partial (accepted limitation)
   (`--remap-path-prefix=<build-dir>=…`), which makes these units identical
   across checkouts.
 
+## Windows: path check by byte search (2026-12-06, CI, partial)
+
+Status: partial (nothing is seeded on Windows; correct, no gain)
+
+- **What happened:** the first CI run seeded on Windows only from *linked*
+  worktrees, never from the main one. Git writes linked worktree paths with
+  `/` (`worktrees/<name>/gitdir`), artifacts contain `\`, and the needles
+  only added a `/` variant of each path, so units naming the other checkout
+  passed the check. From the main worktree (found through `commondir`, so
+  spelled with `\`) the check worked and rejected every unit.
+- **Fix:** needles in every spelling (both separators, without `\\?\`,
+  either drive-letter case) and discovered paths normalized. Unit-tested on
+  Windows (`seed::inspect::tests::windows_spellings`).
+- **Why nothing is seeded on Windows:** MSVC objects record their own path
+  (CodeView `S_OBJNAME`) and executables their PDB path, both in the build
+  dir; windows-gnu objects name it in DWARF. Every registry rlib therefore
+  names the other checkout's build dir. These are debug-only paths, but the
+  check can't tell them apart from paths that matter, and the policy is to be
+  conservative. The tests expect no seeding there, and the build to be
+  unchanged.
+- **Revisit when:** `portable-paths` remaps the build dir; or with a Windows
+  allowance for `S_OBJNAME` (harmless: debuggers use the PDB built at link
+  time here) if measured to be the only path left.
+
 ## Results
 
 Local, 2026-12-06, `fork/bench` `worktrees` scenario (`--jobs 4`, run id
