@@ -336,7 +336,9 @@ class Bench:
             # Like a user whose `rustc` on PATH is rustup's proxy: leave RUSTC
             # and RUSTDOC unset so that Cargo finds the proxies (the default
             # toolchain is the one `toolchain_bin` belongs to).
-            proxy = shutil.which("rustup")
+            # Prefer rustup's own directory: `which` may find a version manager's shim.
+            cargo_bin = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "bin"
+            proxy = str(cargo_bin / f"rustup{EXE}") if (cargo_bin / f"rustup{EXE}").exists() else shutil.which("rustup")
             if not proxy:
                 raise SystemExit("--through-proxy needs rustup on PATH")
             for var in ("RUSTC", "RUSTDOC"):
