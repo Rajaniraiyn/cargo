@@ -4017,7 +4017,7 @@ src/lib.rs
 
 "#]])
         .run();
-    p.cargo("package").with_stderr_data(str![[r#"
+    p.cargo("package").with_stderr_data(crate::fork_freshness::reverified(str![[r#"
 [WARNING] manifest has no documentation, homepage or repository
  |
  = [NOTE] see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
@@ -4032,7 +4032,7 @@ src/lib.rs
 [COMPILING] foo v0.0.1 ([ROOT]/foo/target/package/foo-0.0.1)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
-"#]]).run();
+"#]])).run();
 
     let f = File::open(&p.root().join("target/package/foo-0.0.1.crate")).unwrap();
     validate_crate_contents(
