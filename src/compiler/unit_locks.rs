@@ -700,6 +700,27 @@ fn write_stamp(file: &File) -> io::Result<()> {
     f.write_all(stamp.as_bytes())
 }
 
+/// `create_dir_all` for a unit's output directory while planning, when other
+/// processes may be building the unit: its job clears the directory with
+/// `remove_dir_all` first, and on Windows creating a directory that is being
+/// deleted fails with "Access is denied" until the deletion completes.
+pub fn create_unit_dir_all(path: &Path) -> CargoResult<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::create_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(anyhow::Error::from(e))
+                    .with_context(|| format!("failed to create directory `{}`", path.display()));
+            }
+        }
+    }
+}
+
 /// Hard-links (or copies) `src` to `dst` so that `dst` is replaced
 /// atomically. Several commands may uplift the same artifact at once now that
 /// they share the artifact directory; stock Cargo's remove-then-link would

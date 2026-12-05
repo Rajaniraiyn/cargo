@@ -549,7 +549,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     continue;
                 }
                 let out_dir = self.files().out_dir(unit);
-                paths::create_dir_all(&out_dir)?;
+                if self.locking == LockingMode::Fork {
+                    super::unit_locks::create_unit_dir_all(&out_dir)?;
+                } else {
+                    paths::create_dir_all(&out_dir)?;
+                }
                 if unit.target.is_dylib() {
                     self.compilation
                         .dylibs_path

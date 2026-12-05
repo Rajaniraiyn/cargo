@@ -202,3 +202,18 @@ Status: failed, fixed
 - **Fix:** for single-flight units the dirty job truncates the file after it
   gets the exclusive lock, just before building. Test:
   `fork_locking::planning_leaves_units_in_use_alone` (fails without the fix).
+
+## Creating unit directories while another process clears them (2026-12-06, branch `dev/locking`, bug fixed)
+
+Status: failed, fixed
+
+- **Bug:** `BuildRunner::prepare` creates every unit's `out` directory before
+  any unit lock is taken, and a rustc job starts by clearing its unit's
+  `out` directory (`remove_dir_all` then `create_dir_all`). Under stock
+  Cargo the whole-directory lock keeps those apart; with per-unit locks a
+  command planning while another builds can hit the deletion. On Windows
+  that fails with "Access is denied" (`concurrent::no_deadlock_with_git_dependencies`,
+  Windows gnu nightly, PR #2).
+- **Fix:** in per-unit mode, `prepare` retries `create_dir_all` on
+  permission errors for up to 1 s (`unit_locks::create_unit_dir_all`); the
+  deletion it waits for is of one small directory.
