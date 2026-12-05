@@ -652,11 +652,21 @@ def cmd_report(args):
 def cmd_identity(args):
     """Compare artifact manifests from the `identity` scenario; exit 1 if any artifact differs."""
     a, b = (json.loads(Path(m).read_text()) for m in (args.a, args.b))
+    noise: set[str] = set()
+    if args.noise:
+        # Artifacts that differ between two builds by the same cargo (e.g. MSVC link.exe
+        # output embeds timestamps and PDB GUIDs) can't be compared.
+        n1, n2 = (json.loads(Path(m).read_text()) for m in args.noise)
+        noise = {k for k in n1.keys() | n2.keys() if n1.get(k) != n2.get(k)}
     only_a, only_b = sorted(a.keys() - b.keys()), sorted(b.keys() - a.keys())
-    differ = sorted(k for k in a.keys() & b.keys() if a[k] != b[k])
-    same = len(a.keys() & b.keys()) - len(differ)
+    differ = sorted(k for k in a.keys() & b.keys() if a[k] != b[k] and k not in noise)
+    skipped = len(noise & a.keys() & b.keys())
+    same = len(a.keys() & b.keys()) - len(differ) - skipped
     print(f"{same} identical, {len(differ)} differ, {len(only_a)} only in {Path(args.a).name}, "
-          f"{len(only_b)} only in {Path(args.b).name}")
+          f"{len(only_b)} only in {Path(args.b).name}"
+          + (f", {skipped} skipped (not reproducible even with the same cargo)" if args.noise else ""))
+    for k in sorted(noise)[:20]:
+        print(f"  not reproducible: {k}")
     for title, items in (("differ", differ), ("only in first", only_a), ("only in second", only_b)):
         for k in items[:50]:
             print(f"  {title}: {k}")
@@ -692,6 +702,8 @@ def main():
     ident = sub.add_parser("identity", help="compare two artifact manifests from the identity scenario")
     ident.add_argument("a")
     ident.add_argument("b")
+    ident.add_argument("--noise", nargs=2, metavar="MANIFEST",
+                       help="two manifests from the same cargo; artifacts differing between them are skipped")
     ident.set_defaults(func=cmd_identity)
     args = ap.parse_args()
     args.func(args)
