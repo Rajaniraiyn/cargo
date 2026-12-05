@@ -186,3 +186,40 @@ target dirs, one `CARGO_HOME`; wall / user CPU-s):
 | c | 29.7 s / 275 | 36.0 s / 290 |
 | e (headroom) | 33.9 s / 280 | 41.6 s / 285 |
 | f (headroom) | 35.2 s / 293 | 34.3 s / 277 |
+
+### CI (`fork-bench.yml`, ripgrep, 4-CPU runners, one runner per shard)
+
+Run 47564839281 = probing; run 47567674946 = headroom. Wall / CPU-s.
+fork-stock is the same binary with `CARGO_FORK_MODE=stock`.
+
+| OS | Step | fork-stock | fork (probing) | fork (headroom) | fork-stock (headroom run) |
+|---|---|---|---|---|---|
+| Linux | worktrees-parallel: 4 at once | 40.0 s / 158 | 37.6 s / 147 | **33.0 s / 129** | 35.9 s / 141 |
+| Linux | concurrent: build+check+clippy+test | 17.4 s / 61 | 20.2 s / 57 | 13.6 s / 45 | 15.3 s / 44 |
+| Linux | warm: edit leaf | 1.51 s | 1.60 s | 1.62 s | 1.55 s |
+| Linux | warm: check after build | 3.38 s | 3.39 s | 3.80 s | 3.74 s |
+| macOS | worktrees-parallel: 4 at once | 63.0 s / 154 | 60.2 s / 150 | **70.9 s / 177** | 74.3 s / 180 |
+| macOS | warm: edit core | 2.92 s | 3.01 s | 2.68 s | 3.26 s |
+| Windows | worktrees-parallel: 4 at once | 72.2 s / 276 | 76.7 s / 291 | 73.0 s / 277 | 71.5 s / 274 |
+| Windows | warm: edit leaf | 3.87 s | 4.65 s | 3.95 s | 3.85 s |
+| Windows | warm: edit core | 5.20 s | 6.61 s | 5.57 s | 5.07 s |
+| Windows | warm: check after build | 6.79 s | 8.09 s | 8.29 s | 6.73 s |
+
+Linux, 4 parallel worktrees: −8% wall and −9% CPU-s against fork-stock in the
+same run. On 4-CPU runners the gap is small by construction: stock runs 4 × 4
+jobs on 4 CPUs, the pool 4 slots plus up to 4 implicit tokens. Lock waits are
+unchanged (14 vs 14): they come from the build-directory and package-cache
+locks, which the pool doesn't touch. Windows short steps were still slower,
+which led to the next entry.
+
+## Growing one token per feeder step (2026-12-06, branch `dev/job-pool`, superseded)
+
+Status: superseded by growing all missing tokens at once
+
+- **Idea:** add one token, wait 1 ms for the job queue to report its new
+  shortage, repeat; that avoids overshooting while the job queue lags.
+- **Why it failed:** the 1 ms wait is a timer tick, ~15.6 ms on Windows, so a
+  wave of k ready units waited k ticks. Windows `warm` "check after build"
+  8.29 s vs 6.73 s fork-stock, "edit core" 5.57 s vs 5.07 s.
+- **Now:** the job queue reports exactly how many tokens it lacks; the feeder
+  adds that many (minus free ones already in the pipe) in one step.
