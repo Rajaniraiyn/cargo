@@ -905,34 +905,45 @@ impl Feeder {
         }
 
         // Grow: for jobs the queue waits to start, or to restore the headroom.
-        let room = self.extras.len() < target.min(self.plan.cap) && self.inventory > 0;
-        let wants = unmet > 0 && avail == 0 && self.grew_at.is_none();
+        // The job queue says exactly how many tokens it lacks, so all of them
+        // are added at once (timer granularity on Windows is ~15 ms).
+        let room = (target.min(self.plan.cap))
+            .saturating_sub(self.extras.len())
+            .min(self.inventory);
+        let wanted = if self.grew_at.is_none() {
+            unmet.saturating_sub(avail)
+        } else {
+            0
+        };
+        let grow = wanted.max(headroom.saturating_sub(avail)).min(room);
         let mut waiting = false;
-        if room && (wants || avail < headroom) {
+        for _ in 0..grow {
             let slot = match self.spare.pop() {
                 Some(s) => Some(s),
                 None => self.scan()?,
             };
-            match slot {
-                Some(slot) => {
-                    self.extras.push(slot);
-                    self.inventory -= 1;
-                    self.client.release_raw()?;
-                    self.grew_at = Some(now);
-                    tracing::trace!(
-                        "job pool: grow to {} (unmet {unmet}, avail {avail})",
-                        self.extras.len()
-                    );
-                }
-                None if wants => {
+            let Some(slot) = slot else {
+                if wanted > 0 {
                     waiting = true;
                     self.spawn_waiter()?;
                 }
-                None => {}
-            }
-        } else if unmet > 0 && room && self.wait_lock.is_some() {
-            waiting = true; // still waiting; the token was not used yet
+                break;
+            };
+            self.extras.push(slot);
+            self.inventory -= 1;
+            self.client.release_raw()?;
+            self.grew_at = Some(now);
         }
+        if grow > 0 {
+            tracing::trace!(
+                "job pool: extras {} (unmet {unmet}, avail {avail}, waiting {waiting})",
+                self.extras.len()
+            );
+        }
+        if !waiting && unmet > avail && room > 0 && self.wait_lock.is_some() {
+            waiting = true; // still waiting; the tokens were not taken yet
+        }
+        let room = room > 0;
         self.set_waiting(waiting)?;
         // Slots from waiter threads are kept while we still want tokens, so
         // a waiter doesn't lose its place to a momentary lull.
