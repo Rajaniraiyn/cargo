@@ -111,11 +111,10 @@ verification (see `fork/bench`).
 | `ci` | Incremental off; no dependency debuginfo; test binaries stripped | Debugging |
 | `fast-deps` | Dependencies at `opt-level = 1`; host-only units (proc macros, build scripts) stay at opt-level 0 | UB- or timing-sensitive code can behave differently |
 | `hint-unused` | `hint-mostly-unused` for a curated list of huge crates | Slower if the crate is mostly used |
-| `cranelift-local` | Cranelift for workspace crates, LLVM fallback for a deny-list | Unsupported intrinsics trap at runtime |
+| `cranelift-local` | Cranelift for workspace crates, LLVM fallback for a deny-list. The only alternative backend the fork offers (not Forge's) | Unsupported intrinsics trap at runtime |
 | `unify` | Workspace-wide feature unification | Mutually exclusive features break |
 | `dedupe-deps` | Resolver prefers versions already in the graph, so fewer duplicate crates compile | `Cargo.lock` differs from stock resolution |
 | `hot-patch` | Dev builds patch the running binary's changed functions via jump stubs instead of relinking | Research; dev builds only |
-| `alt-backend` | A faster non-LLVM codegen backend for dev builds (Forge's `rustc_codegen_forge`, Cranelift) | Research: immature; machine code differs |
 
 ## Verification
 
