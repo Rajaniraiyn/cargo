@@ -152,6 +152,7 @@ fn merge_cross_crate_info(ws: &Workspace<'_>, compilation: &Compilation<'_>) -> 
 
         fingerprint.persist(|doc_parts_dirs| {
             let mut cmd = ProcessBuilder::new(ws.gctx().rustdoc()?);
+            ws.gctx().apply_fast_toolchain_env(&mut cmd);
             if ws.gctx().extra_verbose() {
                 cmd.display_env_vars();
             }

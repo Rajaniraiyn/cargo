@@ -65,6 +65,7 @@
 //! read the environment variable due to ambiguity. (See `ConfigMapAccess` for
 //! more details.)
 
+use cargo_util::ProcessBuilder;
 use cargo_util::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -214,6 +215,8 @@ pub struct GlobalContext {
     net_config: OnceLock<CargoNetConfig>,
     build_config: OnceLock<CargoBuildConfig>,
     fork: OnceLock<crate::fork::ForkSettings>,
+    /// The real toolchain behind the rustup proxy, see [`crate::util::fast_rustc`].
+    fast_toolchain: OnceLock<Option<crate::util::fast_rustc::FastToolchain>>,
     target_cfgs: OnceLock<Vec<(String, TargetCfgConfig)>>,
     doc_extern_map: OnceLock<RustdocExternMap>,
     progress_config: ProgressConfig,
@@ -344,6 +347,7 @@ impl GlobalContext {
             net_config: Default::default(),
             build_config: Default::default(),
             fork: Default::default(),
+            fast_toolchain: Default::default(),
             target_cfgs: Default::default(),
             doc_extern_map: Default::default(),
             progress_config: ProgressConfig::default(),
@@ -467,8 +471,29 @@ impl GlobalContext {
             &self.build_config()?.rustc_workspace_wrapper,
         );
 
+        // Decide where to look for toolchain overrides before the first
+        // `get_tool`, as rustc runs in the workspace root.
+        if let Some(ws) = ws {
+            self.fast_toolchain(ws.root());
+        }
+        let fast = self.fast_toolchain(&self.cwd);
+        let rustc_path = self.get_tool(Tool::Rustc, &self.build_config()?.rustc);
+        let extra_env = match fast {
+            Some(fast) if fast.owns(&rustc_path) => fast.env.clone(),
+            _ => Vec::new(),
+        };
+        let shared_cache_dir = (self.cache_rustc_info
+            && self.fork()?.is_enabled(crate::fork::Deviation::FastRustc))
+        .then(|| {
+            self.cargo_home
+                .as_path_unlocked()
+                .join(".fork")
+                .join("rustc-info")
+        });
         Rustc::new(
-            self.get_tool(Tool::Rustc, &self.build_config()?.rustc),
+            rustc_path,
+            extra_env,
+            shared_cache_dir,
             wrapper,
             rustc_workspace_wrapper,
             &self
@@ -484,6 +509,26 @@ impl GlobalContext {
             },
             self,
         )
+    }
+
+    /// The real toolchain behind the rustup proxy, if the `fast-rustc`
+    /// deviation can safely skip the proxy (see [`crate::util::fast_rustc`]).
+    ///
+    /// `dir` is where rustc will run; only the first call's value is used.
+    pub fn fast_toolchain(&self, dir: &Path) -> Option<&crate::util::fast_rustc::FastToolchain> {
+        self.fast_toolchain
+            .get_or_init(|| crate::util::fast_rustc::resolve(self, dir))
+            .as_ref()
+    }
+
+    /// Sets on `cmd` the environment rustup's proxy would have set, if `cmd`
+    /// runs a tool we resolved past the proxy.
+    pub fn apply_fast_toolchain_env(&self, cmd: &mut ProcessBuilder) {
+        if let Some(fast) = self.fast_toolchain(&self.cwd) {
+            if fast.owns(Path::new(cmd.get_program())) {
+                fast.apply_env(cmd);
+            }
+        }
     }
 
     /// Gets the path to the `cargo` executable.
@@ -1167,6 +1212,11 @@ impl GlobalContext {
                 let tool_exe = Path::new(tool_str).with_extension(env::consts::EXE_EXTENSION);
                 let toolchain_exe = toolchain_dir.join("bin").join(&tool_exe);
                 toolchain_exe.exists().then_some(toolchain_exe)
+            })
+            .or_else(|| {
+                // The fork's `fast-rustc`: the same shortcut when Cargo wasn't
+                // started by rustup, found by asking the proxy once.
+                self.fast_toolchain(&self.cwd)?.tool(tool_str)
             })
             .unwrap_or_else(|| PathBuf::from(tool_str))
     }

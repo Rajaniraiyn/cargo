@@ -1,5 +1,6 @@
 use cargo_util::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -32,6 +33,9 @@ pub struct Rustc {
     pub host: InternedString,
     /// The rustc full commit hash, this comes from `verbose_version`.
     pub commit_hash: Option<String>,
+    /// Environment rustup's proxy would have set, when we skipped the proxy
+    /// (the fork's `fast-rustc`, see [`crate::util::fast_rustc`]).
+    extra_env: Vec<(&'static str, OsString)>,
     cache: Mutex<Cache>,
 }
 
@@ -44,6 +48,8 @@ impl Rustc {
     #[tracing::instrument(skip(gctx))]
     pub fn new(
         path: PathBuf,
+        extra_env: Vec<(&'static str, OsString)>,
+        shared_cache_dir: Option<PathBuf>,
         wrapper: Option<PathBuf>,
         workspace_wrapper: Option<PathBuf>,
         rustup_rustc: &Path,
@@ -56,12 +62,17 @@ impl Rustc {
             &path,
             rustup_rustc,
             cache_location,
+            shared_cache_dir,
+            extra_env.iter().map(|(k, _)| *k).collect(),
             gctx,
         );
 
         let mut cmd = ProcessBuilder::new(&path)
             .wrapped(workspace_wrapper.as_ref())
             .wrapped(wrapper.as_deref());
+        for (k, v) in &extra_env {
+            cmd.env(k, v);
+        }
         apply_env_config(gctx, &mut cmd)?;
         cmd.env(crate::CARGO_ENV, gctx.cargo_exe()?);
         cmd.arg("-vV");
@@ -113,6 +124,7 @@ impl Rustc {
             version,
             host,
             commit_hash,
+            extra_env,
             cache: Mutex::new(cache),
         })
     }
@@ -121,7 +133,15 @@ impl Rustc {
     pub fn process(&self) -> ProcessBuilder {
         let mut cmd = ProcessBuilder::new(self.path.as_path()).wrapped(self.wrapper.as_ref());
         cmd.retry_with_argfile(true);
+        self.apply_extra_env(&mut cmd);
         cmd
+    }
+
+    /// Sets the environment rustup's proxy would have set (see `fast-rustc`).
+    pub fn apply_extra_env(&self, cmd: &mut ProcessBuilder) {
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
     }
 
     /// Gets a process builder set up to use the found rustc version, with a wrapper if `Some`.
@@ -130,12 +150,14 @@ impl Rustc {
             .wrapped(self.workspace_wrapper.as_ref())
             .wrapped(self.wrapper.as_ref());
         cmd.retry_with_argfile(true);
+        self.apply_extra_env(&mut cmd);
         cmd
     }
 
     pub fn process_no_wrapper(&self) -> ProcessBuilder {
         let mut cmd = ProcessBuilder::new(&self.path);
         cmd.retry_with_argfile(true);
+        self.apply_extra_env(&mut cmd);
         cmd
     }
 
@@ -174,6 +196,107 @@ struct Cache {
     cache_location: Option<PathBuf>,
     dirty: bool,
     data: CacheData,
+    shared: Option<SharedCache>,
+}
+
+/// The fork's `fast-rustc` cache shared by every workspace of this user
+/// (`$CARGO_HOME/.fork/rustc-info/<fingerprint>.json`).
+///
+/// It holds the same kind of data as the per-target-dir cache, for the same
+/// rustc fingerprint, so a new worktree or target dir doesn't re-probe rustc.
+/// Entries are keyed by the command line plus the environment variables that
+/// can change what rustc prints (`SHARED_ENV`).
+#[derive(Debug)]
+struct SharedCache {
+    location: PathBuf,
+    rustc_fingerprint: u64,
+    /// Hash of the relevant environment, mixed into every cache key.
+    salt: u64,
+    /// Variables that are set on every command from the toolchain itself
+    /// (so they are implied by the rustc fingerprint) and must not affect keys.
+    ignored_env: Vec<&'static str>,
+    /// Outputs computed by this process, to be added to the file on exit.
+    new: HashMap<u64, Output>,
+}
+
+/// Environment variables, besides those set on the command, that can change
+/// what `rustc --print ...` outputs.
+const SHARED_ENV: &[&str] = &[
+    "RUSTC_BOOTSTRAP",
+    "RUSTUP_TOOLCHAIN",
+    "RUSTUP_HOME",
+    "RUST_TARGET_PATH",
+    "SDKROOT",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+];
+
+impl SharedCache {
+    fn load(
+        dir: PathBuf,
+        rustc_fingerprint: u64,
+        ignored_env: Vec<&'static str>,
+        gctx: &GlobalContext,
+    ) -> (SharedCache, CacheData) {
+        let mut hasher = StableHasher::new();
+        for var in SHARED_ENV {
+            var.hash(&mut hasher);
+            gctx.get_env_os(var).hash(&mut hasher);
+        }
+        let shared = SharedCache {
+            location: dir.join(format!("{rustc_fingerprint:016x}.json")),
+            rustc_fingerprint,
+            salt: Hasher::finish(&hasher),
+            ignored_env,
+            new: HashMap::default(),
+        };
+        let data = shared.read();
+        (shared, data)
+    }
+
+    fn read(&self) -> CacheData {
+        let data = paths::read(&self.location)
+            .ok()
+            .and_then(|json| serde_json::from_str::<CacheData>(&json).ok())
+            .filter(|data| data.rustc_fingerprint == self.rustc_fingerprint);
+        data.unwrap_or_else(|| CacheData {
+            rustc_fingerprint: self.rustc_fingerprint,
+            ..CacheData::default()
+        })
+    }
+
+    /// Commands whose output may depend on files we don't see (a target spec
+    /// `.json` or an `@argfile`) aren't shared across workspaces.
+    fn shareable(cmd: &ProcessBuilder) -> bool {
+        cmd.get_args().all(|arg| {
+            let arg = arg.to_string_lossy();
+            !arg.contains(".json") && !arg.starts_with('@')
+        })
+    }
+
+    /// Adds what this process learned to the file, merging with other cargos.
+    fn save(&mut self) {
+        if self.new.is_empty() {
+            return;
+        }
+        let mut data = self.read();
+        data.outputs.extend(self.new.drain());
+        let result = (|| -> CargoResult<()> {
+            let dir = self.location.parent().unwrap();
+            paths::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            std::io::Write::write_all(&mut tmp, serde_json::to_string(&data)?.as_bytes())?;
+            tmp.persist(&self.location)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => info!("updated shared rustc info cache"),
+            Err(e) => warn!("failed to update shared rustc info cache: {}", e),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -183,7 +306,7 @@ struct CacheData {
     successes: HashMap<u64, bool>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 struct Output {
     success: bool,
     status: String,
@@ -199,39 +322,64 @@ impl Cache {
         rustc: &Path,
         rustup_rustc: &Path,
         cache_location: Option<PathBuf>,
+        shared_dir: Option<PathBuf>,
+        ignored_env: Vec<&'static str>,
         gctx: &GlobalContext,
     ) -> Cache {
-        match (
-            cache_location,
-            rustc_fingerprint(wrapper, workspace_wrapper, rustc, rustup_rustc, gctx),
-        ) {
-            (Some(cache_location), Ok(rustc_fingerprint)) => {
-                let empty = CacheData {
+        let fingerprint = rustc_fingerprint(wrapper, workspace_wrapper, rustc, rustup_rustc, gctx);
+        match fingerprint {
+            Ok(rustc_fingerprint) => {
+                let (shared, shared_data) = match shared_dir {
+                    Some(dir) => {
+                        let (s, d) = SharedCache::load(dir, rustc_fingerprint, ignored_env, gctx);
+                        (Some(s), Some(d))
+                    }
+                    None => (None, None),
+                };
+                let empty = || CacheData {
                     rustc_fingerprint,
                     outputs: HashMap::default(),
                     successes: HashMap::default(),
                 };
-                let mut dirty = true;
-                let data = match read(&cache_location) {
-                    Ok(data) => {
-                        if data.rustc_fingerprint == rustc_fingerprint {
+                let (mut data, dirty) = match &cache_location {
+                    Some(cache_location) => match read(cache_location) {
+                        Ok(data) if data.rustc_fingerprint == rustc_fingerprint => {
                             debug!("reusing existing rustc info cache");
-                            dirty = false;
-                            data
-                        } else {
-                            debug!("different compiler, creating new rustc info cache");
-                            empty
+                            (data, false)
                         }
-                    }
-                    Err(e) => {
-                        debug!("failed to read rustc info cache: {}", e);
-                        empty
+                        Ok(_) => {
+                            debug!("different compiler, creating new rustc info cache");
+                            (empty(), true)
+                        }
+                        Err(e) => {
+                            debug!("failed to read rustc info cache: {}", e);
+                            (empty(), true)
+                        }
+                    },
+                    None => {
+                        debug!("rustc info cache disabled");
+                        (empty(), false)
                     }
                 };
+                // Seed this cache with what other workspaces have learned.
+                let mut dirty = dirty;
+                if let Some(shared_data) = shared_data {
+                    if !shared_data.outputs.is_empty() {
+                        debug!("seeding rustc info cache from the shared cache");
+                    }
+                    for (k, v) in shared_data.outputs {
+                        if let std::collections::hash_map::Entry::Vacant(e) = data.outputs.entry(k)
+                        {
+                            e.insert(v);
+                            dirty |= cache_location.is_some();
+                        }
+                    }
+                }
                 return Cache {
-                    cache_location: Some(cache_location),
+                    cache_location,
                     dirty,
                     data,
+                    shared,
                 };
 
                 fn read(path: &Path) -> CargoResult<CacheData> {
@@ -239,15 +387,14 @@ impl Cache {
                     Ok(serde_json::from_str(&json)?)
                 }
             }
-            (_, fingerprint) => {
-                if let Err(e) = fingerprint {
-                    warn!("failed to calculate rustc fingerprint: {}", e);
-                }
+            Err(e) => {
+                warn!("failed to calculate rustc fingerprint: {}", e);
                 debug!("rustc info cache disabled");
                 Cache {
                     cache_location: None,
                     dirty: false,
                     data: CacheData::default(),
+                    shared: None,
                 }
             }
         }
@@ -258,7 +405,12 @@ impl Cache {
         cmd: &ProcessBuilder,
         extra_fingerprint: u64,
     ) -> CargoResult<(String, String)> {
-        let key = process_fingerprint(cmd, extra_fingerprint);
+        let key = match &self.shared {
+            Some(shared) => {
+                process_fingerprint(cmd, extra_fingerprint, shared.salt, &shared.ignored_env)
+            }
+            None => process_fingerprint(cmd, extra_fingerprint, 0, &[]),
+        };
         if let std::collections::hash_map::Entry::Vacant(e) = self.data.outputs.entry(key) {
             debug!("rustc info cache miss");
             debug!("running {}", cmd);
@@ -281,6 +433,11 @@ impl Cache {
                 stderr,
             });
             self.dirty = true;
+            if let Some(shared) = &mut self.shared {
+                if SharedCache::shareable(cmd) {
+                    shared.new.insert(key, self.data.outputs[&key].clone());
+                }
+            }
         } else {
             debug!("rustc info cache hit");
         }
@@ -302,6 +459,9 @@ impl Cache {
 
 impl Drop for Cache {
     fn drop(&mut self) {
+        if let Some(shared) = &mut self.shared {
+            shared.save();
+        }
         if !self.dirty {
             return;
         }
@@ -382,11 +542,23 @@ fn rustc_fingerprint(
     Ok(Hasher::finish(&hasher))
 }
 
-fn process_fingerprint(cmd: &ProcessBuilder, extra_fingerprint: u64) -> u64 {
+fn process_fingerprint(
+    cmd: &ProcessBuilder,
+    extra_fingerprint: u64,
+    salt: u64,
+    ignored_env: &[&'static str],
+) -> u64 {
     let mut hasher = StableHasher::new();
     extra_fingerprint.hash(&mut hasher);
+    if salt != 0 {
+        salt.hash(&mut hasher);
+    }
     cmd.get_args().for_each(|arg| arg.hash(&mut hasher));
-    let mut env = cmd.get_envs().iter().collect::<Vec<_>>();
+    let mut env = cmd
+        .get_envs()
+        .iter()
+        .filter(|(k, _)| !ignored_env.contains(&k.as_str()))
+        .collect::<Vec<_>>();
     env.sort_unstable();
     env.hash(&mut hasher);
     Hasher::finish(&hasher)
