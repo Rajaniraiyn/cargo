@@ -185,9 +185,7 @@ fn fast_rustc_skips_the_proxy() {
             "{line}"
         );
     }
-    p.process(&p.bin("foo"))
-        .with_stdout_contains("hello")
-        .run();
+    p.process(&p.bin("foo")).with_stdout_contains("hello").run();
 }
 
 #[cargo_test]

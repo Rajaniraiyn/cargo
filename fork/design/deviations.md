@@ -95,10 +95,10 @@ verification (see `fork/bench`).
 | `portable-paths` | Paths in artifacts are remapped so units are identical across checkouts (needed for `shared-store`); debuggers get source mapping | trim-paths, `-Zremap-cwd-prefix` | planned; must keep item 3 |
 | `build-dir` | Intermediates default to a per-repository directory outside the worktree; `target/` keeps final artifacts | cargo#16147; `{cargo-cache-home}` templates | planned |
 | `lean-writes` | Unchanged fingerprints, dep-info and build-script output aren't rewritten; no mtime-only rewrites; reflink-first copies; no fsync on scratch | cargo `write_if_changed`; SSD-wear measurements | planned |
-| `embed-metadata` | `-Cembed-metadata=no` (5–35% smaller target) | cargo#17533 (in FCP) | planned |
+| `embed-metadata` | `-Cembed-metadata=no` for rlibs (5–35% smaller target) whenever the rustc in use accepts it (1.101+, confirmed by a cached probe); dylibs keep their metadata, as upstream defers them | cargo#17533 (in FCP), rust#163436 | in progress (`dev/fast-rustc`) |
 | `nightly-debuginfo` | Dev profile `debug = line-tables-only` for dependencies, as upstream nightly does (#17518) | upstream nightly | planned; check item 3 |
 | `fetch` | Overlapped, parallel download, extract and compile; index prefetch | cargo#15997, #15934, #15676 | planned |
-| `fast-rustc` | Real rustc resolved once (no rustup proxy per call); `rustc -vV` probe cached across workspaces | PR #10998, PR #17283 | planned |
+| `fast-rustc` | When `rustc` on `PATH` is a rustup proxy and Cargo wasn't started by rustup, the real toolchain rustc is resolved once (`rustc --print sysroot`) and used for every rustc/rustdoc call; `rustc -vV` and target-info probes are cached across workspaces in `$CARGO_HOME/.fork/rustc-info` | PR #10998, PR #17283 | in progress (`dev/fast-rustc`) |
 | `gc` | Automatic GC of build dirs and the store within a budget, never touching units in use | cargo#17524, #13136; huacnlee; cargo-gc | planned |
 | `install-reuse` | `cargo install` reuses the shared store; `install a b c` builds in parallel | cargo#13259, #9741 | planned |
 | `native-object-cache` | C/C++ objects compiled by build scripts (`cc`, `cmake`) are cached by compiler identity and preprocessed input, so `ring`/libgit2/openssl-style C builds aren't repeated per worktree | Forge (PATH compiler aliases, built-in or ccache), ccache, sccache | planned |
