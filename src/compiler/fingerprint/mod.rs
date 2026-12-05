@@ -39,6 +39,11 @@
 //!    rustc will emit the needed metadata at the time of writing. This is dependent
 //!    on the unstable feature `-Z checksum-hash-algorithm`.
 //!
+//!  - Fork (`content-freshness`, on by default): path units use the same
+//!    checksum comparison on stable rustc, with Cargo hashing the inputs
+//!    itself, a persistent stat cache, and one previous generation of outputs
+//!    per unit to switch back to. See `fingerprint/content.rs`.
+//!
 //! Note: Fingerprinting is not a perfect solution. Filesystem mtime tracking
 //! is notoriously imprecise and problematic. Only a small part of the
 //! environment is captured. This is a balance of performance, simplicity, and
