@@ -86,7 +86,7 @@ verification (see `fork/bench`).
 
 | ID | What changes vs stock | Basis | Status |
 |---|---|---|---|
-| `job-pool` | Every cargo process on the machine shares one memory-aware job pool; foreground commands go first; slots are released while waiting on locks | kache, mr-boxington; cargo#6747, #12912 | planned |
+| `job-pool` | Every cargo process on the machine shares one memory-aware job pool; foreground commands go first; slots are released while waiting on locks | kache, mr-boxington; cargo#6747, #12912 | in progress: implemented on `dev/job-pool` (draft PR #1); see `attempts/job-pool.md` |
 | `scheduling` | Longest-remaining-path scheduling from recorded unit timings; O(1) dispatch | cargo#7396, #7437; Ada's study | planned |
 | `locking` | Deadlock-free per-unit locks; `check` never waits on `build` | `-Zfine-grain-locking` + fix for #17508; huacnlee | planned |
 | `content-freshness` | Freshness by content hash with a stat cache, so undo, branch switches and new worktrees don't rebuild | `-Zchecksum-freshness`; Zig/ccache manifests | planned |
