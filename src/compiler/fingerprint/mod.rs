@@ -695,7 +695,10 @@ pub(crate) fn built_as_planned(
             }
             fingerprint.clear_memoized();
         }
-        let expected = util::to_hex(fingerprint.hash_u64());
+        // Exactly what `write_fingerprint` would write, including (with
+        // `content-freshness`) the generations of path dependencies.
+        fingerprint.refresh_dep_gens();
+        let expected = util::to_hex(fingerprint.full_hash());
         debug!(
             "built elsewhere? on disk {on_disk:?}, ours {expected:?} ({})",
             loc.display()

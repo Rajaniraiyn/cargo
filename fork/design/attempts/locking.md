@@ -217,3 +217,56 @@ Status: failed, fixed
 - **Fix:** in per-unit mode, `prepare` retries `create_dir_all` on
   permission errors for up to 1 s (`unit_locks::create_unit_dir_all`); the
   deletion it waits for is of one small directory.
+
+## Merging with `content-freshness` and `job-pool` (2026-12-06, branch `dev/integrate-locking`, adopted)
+
+Status: adopted
+
+- **Conflict that mattered:** `content-freshness` keeps one previous
+  generation per unit. It renamed a unit's files while *planning*:
+  - in `prepare_target`, it stashed the current generation of a dirty unit;
+  - in `calculate`, it swapped the previous generation back on undo.
+
+  Under per-unit locks, planning holds units only shared (step 3), so both
+  renames could pull outputs from under another process that found the
+  unit fresh. Freshness already turned generations off under
+  `-Zfine-grain-locking` for this reason. Doing the same for fork locking
+  would have lost undo (35 s → 0.24 s), because `locking` is a default
+  deviation.
+- **Resolution:**
+  - **Stash:** moved into the unit's job (`fingerprint::GenerationStash`, run
+    by the work wrapper in `compiler::compile` right before the fingerprint
+    is truncated), once the job holds the unit exclusively. Without unit
+    locks it still runs in `prepare_target`.
+  - **Swap:** `UnitLocks::try_rewrite_now`. It reads the stamp under the
+    shared lock, unlocks, and *tries* the exclusive lock. If the stamp is
+    unchanged it swaps, writes a new stamp (the outputs changed, so other
+    processes' reuse checks must notice) and downgrades. If the try fails,
+    it takes the shared lock back (a (b) wait), and the unit stays stale
+    and is rebuilt.
+
+  This adds no blocking exclusive wait, and while holding the lock it only
+  renames, so the deadlock argument holds.
+- **Cost:** undo while another cargo process uses the same unit rebuilds it
+  instead of switching. Rare, never wrong.
+- **Other conflicts:**
+  - `BuildRunner::compile`: save the stat cache, then map a gave-up error
+    to `Restart`. Both kept.
+  - The test module list.
+  - The registry rows.
+- **Job pool:** waits lend their token (see `job-pool.md`, "Integration
+  with `locking`").
+- **Bug found by the merge:** `fork_locking::single_flight` rebuilt `dep`
+  in both processes. `built_as_planned` compared the fingerprint file
+  against `hash_u64()`, but with `content-freshness` the file holds
+  `full_hash()`, which also covers the generations of path dependencies.
+  So no unit with path dependencies was ever reused. It now refreshes the
+  dependency generations and compares `full_hash()`, exactly as
+  `write_fingerprint` writes. Afterwards, `fork_locking` (×3) passed, and
+  `crossed_rebuilds_both_succeed`, `planning_leaves_units_in_use_alone`
+  and `concurrent::no_deadlock_with_git_dependencies` passed 5 times out
+  of 5.
+- **Not covered by a test yet:** an undo while another process holds the
+  unit shared (`try_rewrite_now`'s fallback). The single-process undo path
+  goes through `try_rewrite_now` in every `fork_freshness` test, since
+  `locking` is on by default.

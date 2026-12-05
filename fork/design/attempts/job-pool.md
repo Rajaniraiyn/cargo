@@ -298,9 +298,38 @@ deviation's job). Full upstream test suite green on Linux, macOS and Windows
 
 ## What remains
 
-- Call `JobState::while_blocked` from `locking`'s unit-lock waits once
-  dev/locking and dev/job-pool are merged.
 - Measure the memory-pressure throttle (needs a memory-limited cgroup).
 - Optionally lower OS priority of background builds (`SCHED_IDLE`,
   `PRIO_DARWIN_BG`, EcoQoS).
 - Slot weights for SMT / P- and E-cores, and per-unit memory weights.
+
+## Integration with `locking` (2026-12-06, branch `dev/integrate-locking`, adopted)
+
+Status: adopted
+
+- **Idea:** keep `locking`'s invariant (an exclusive holder never waits) by
+  taking the token *before* the exclusive lock, not by reserving a slot.
+  A reserved slot per process would idle a slot on every running cargo,
+  which is the waste the pool exists to remove, and still needs the same
+  ordering rule to be deadlock-free.
+- **Where:** `UnitLocks::acquire` in `src/compiler/unit_locks.rs`. Two waits
+  run under `JobState::while_blocked`:
+  - the blocking `lock.shared()` (another process is building the unit);
+  - the upgrade-wait backoff sleep, but only once the wait is registered
+    (≥ 250 ms). Shorter sleeps are 1–128 ms, and lending around them would
+    churn tokens through the pool for nothing.
+
+  In both, this unit's lock is not held. `while_blocked` re-takes the token
+  before returning, so every `try_exclusive` runs with a token in hand. The
+  `#[allow(dead_code)]` on `while_blocked` is gone.
+- **Why it can't deadlock:** a job waiting for a token holds at most shared
+  unit locks. Tokens are held only by running jobs: rustc or build scripts
+  (which finish), or exclusive holders (which never wait). Blocked jobs
+  have lent theirs.
+- **Known cost:** time spent re-taking a token counts toward the
+  non-oldest waiter's grace period (10 s). Under heavy load that can turn
+  a long wait into a `Restart`, which is slower but never a failure.
+  Cargo's implicit token means one job's lend can briefly add one token to
+  the pool (the same over-subscription by one that rustc's token lending
+  has).
+- **Conflicts:** only `tests/testsuite/main.rs` (module list).
