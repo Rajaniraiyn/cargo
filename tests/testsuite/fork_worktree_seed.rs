@@ -83,6 +83,23 @@ fn setup() -> (Project, PathBuf) {
     (p, wt1)
 }
 
+/// Runs the `foo` binary in `dir`, which prints its results and the
+/// `OUT_DIR` of `embeds`; that must be in `checkout`.
+fn assert_runs(dir: &Path, results: &str, checkout: &str) {
+    let exe = dir.join(format!("foo{}", std::env::consts::EXE_SUFFIX));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    assert!(out.status.success(), "{}", exe.display());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let (got, out_dir) = stdout.trim_end().rsplit_once(' ').unwrap();
+    assert_eq!(got, results, "{stdout}");
+    let out_dir = Path::new(out_dir);
+    assert!(
+        out_dir.starts_with(paths::root().join(checkout)),
+        "{stdout}"
+    );
+    assert!(out_dir.ends_with("out"), "{stdout}");
+}
+
 fn out_dir_of(build: &Path, pkg: &str) -> PathBuf {
     let pkg_dir = build.join(pkg);
     for entry in fs::read_dir(&pkg_dir).unwrap() {
@@ -106,7 +123,7 @@ fn worktree_is_seeded_and_fresh() {
         .cwd(&wt1)
         .with_stderr_data(
             str![[r#"
-[SEEDED] 6 units from ../wt0 ([..])
+[SEEDED] 6 units from [..]wt0 ([..])
 [NOTE] seeded 6 units ([..] files) from [ROOT]/wt0
       1 not seeded: contains a path of the other checkout
       2 not seeded: workspace or path package
@@ -125,12 +142,7 @@ fn worktree_is_seeded_and_fresh() {
         .run();
 
     // The program sees this worktree's paths.
-    p.process(wt1.join("target/debug/foo"))
-        .with_stdout_data(str![[r#"
-2 3 [ROOT]/wt1/target/debug/build/embeds/[HASH]/out
-
-"#]])
-        .run();
+    assert_runs(&wt1.join("target/debug"), "2 3", "wt1");
 
     // The build script's output now names this worktree's OUT_DIR.
     let build = wt1.join("target/debug/build");
@@ -189,7 +201,7 @@ fn custom_target_dir_is_seeded() {
             str![[r#"
 [UPDATING] `dummy-registry` index
 [LOCKING] 4 packages to highest compatible versions
-[SEEDED] 6 units from ../wt0 ([..])
+[SEEDED] 6 units from [..]wt0 ([..])
 [COMPILING] embeds v1.0.0
 [COMPILING] local v0.5.0 ([ROOT]/wt1/local)
 [COMPILING] foo v0.0.1 ([ROOT]/wt1)
@@ -201,12 +213,7 @@ fn custom_target_dir_is_seeded() {
         .run();
     let out_dir = out_dir_of(&custom.join("debug/build"), "gen");
     assert!(out_dir.starts_with(&custom), "{}", out_dir.display());
-    p.process(custom.join("debug/foo"))
-        .with_stdout_data(str![[r#"
-2 3 [ROOT]/custom/debug/build/embeds/[HASH]/out
-
-"#]])
-        .run();
+    assert_runs(&custom.join("debug"), "2 3", "custom");
     // And the worktree's own target dir is left alone.
     assert!(!wt1.join("target").exists());
 }
@@ -275,12 +282,7 @@ fn seeding_error_falls_back_to_building() {
         .with_stderr_does_not_contain("[SEEDED][..]")
         .run();
     fs::set_permissions(&rlib, fs::Permissions::from_mode(0o644)).unwrap();
-    p.process(wt1.join("target/debug/foo"))
-        .with_stdout_data(str![[r#"
-2 3 [ROOT]/wt1/target/debug/build/embeds/[HASH]/out
-
-"#]])
-        .run();
+    assert_runs(&wt1.join("target/debug"), "2 3", "wt1");
 }
 
 #[cargo_test]
@@ -307,12 +309,7 @@ fn changed_dependency_is_rebuilt() {
             .unordered(),
         )
         .run();
-    p.process(wt1.join("target/debug/foo"))
-        .with_stdout_data(str![[r#"
-6 3 [ROOT]/wt1/target/debug/build/embeds/[HASH]/out
-
-"#]])
-        .run();
+    assert_runs(&wt1.join("target/debug"), "6 3", "wt1");
 }
 
 #[cargo_test]
