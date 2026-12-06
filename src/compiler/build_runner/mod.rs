@@ -223,7 +223,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .acquire_package_cache_lock(CacheLockMode::Shared)?;
         let mut queue = JobQueue::new(self.bcx);
         self.lto = super::lto::generate(self.bcx)?;
+        // Must be checked before `prepare_units` creates the build directories.
+        let seed_kinds = super::seed::pending(self.bcx);
         self.prepare_units()?;
+        super::seed::seed(&self, &seed_kinds);
         self.prepare()?;
         // Fork `locking`: freeze every unit we use before reading anything
         // about it, like a build script's previous output in `build_map`, or
