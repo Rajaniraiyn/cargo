@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 
 use crate::prelude::*;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{Project, ProjectBuilder, git, paths, project};
+use cargo_test_support::{Project, ProjectBuilder, fork_stock_mode, git, paths, project};
 
 /// Whether artifacts are expected to be byte-identical across paths here.
 /// Not checked on Windows: MSVC objects may record their own path (CodeView
 /// `S_OBJNAME`) even without debuginfo, which seeding then rejects.
 const IDENTICAL: bool = !cfg!(windows);
+
+/// Lets this test's checkouts find each other through `CARGO_HOME` (off in
+/// the testsuite, whose projects look alike).
+const RECORDS: &str = "__CARGO_FORK_TEST_RECORDS";
 
 /// A registry package that includes a file its build script generated, the
 /// way serde does (`include!(concat!(env!("OUT_DIR"), ...))`).
@@ -80,7 +84,10 @@ fn workspace(p: ProjectBuilder) -> ProjectBuilder {
             }
         "#,
     )
-    .file("lib1/Cargo.toml", &cargo_test_support::basic_lib_manifest("lib1"))
+    .file(
+        "lib1/Cargo.toml",
+        &cargo_test_support::basic_lib_manifest("lib1"),
+    )
     .file(
         "lib1/src/lib.rs",
         r#"
@@ -144,10 +151,15 @@ fn run(p: &Project, profile: &str) -> String {
 
 #[cargo_test]
 fn remaps_units_without_debuginfo() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     let (a, _) = two_copies();
     // Release has no debuginfo: every unit is remapped, workspace members and
     // the registry package that includes generated code alike.
     a.cargo("build --release -v")
+        .env(RECORDS, "1")
         .with_stderr_contains(
             "[RUNNING] `rustc --crate-name lib1 [..]--remap-path-prefix=[ROOT]/a=.[..]",
         )
@@ -157,7 +169,7 @@ fn remaps_units_without_debuginfo() {
         .run();
     // In the dev profile only units without debuginfo: build scripts (and
     // proc macros), and `check`.
-    a.cargo("build -v")
+    a.cargo("build -v").env(RECORDS, "1")
         .with_stderr_contains(
             "[RUNNING] `rustc --crate-name build_script_build [..]--remap-path-prefix=[ROOT]/a=.[..]",
         )
@@ -167,6 +179,7 @@ fn remaps_units_without_debuginfo() {
         )
         .run();
     a.cargo("check -v")
+        .env(RECORDS, "1")
         .with_stderr_contains(
             "[RUNNING] `rustc --crate-name lib1 [..]--remap-path-prefix=[ROOT]/a=.[..]",
         )
@@ -176,11 +189,15 @@ fn remaps_units_without_debuginfo() {
 
 #[cargo_test]
 fn portable_debuginfo_is_opt_in() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     let (a, _) = two_copies();
-    a.cargo("build -v")
+    a.cargo("build -v").env(RECORDS, "1")
         .env("CARGO_FORK_ENABLE", "portable-debuginfo")
         .with_stderr_contains(
-            "[RUNNING] `rustc --crate-name lib1 [..]-C debuginfo=2 [..]--remap-path-prefix=[ROOT]/a=.[..]",
+            "[RUNNING] `rustc --crate-name lib1 [..]--remap-path-prefix=[ROOT]/a=.[..]-C debuginfo=2 [..]",
         )
         .with_stderr_contains(
             "[RUNNING] `rustc --crate-name app [..]--remap-path-prefix=[ROOT]/a=.[..]",
@@ -198,6 +215,7 @@ fn stock_mode_and_opt_out_do_not_remap() {
         ("CARGO_FORK_DISABLE", "portable-paths"),
     ] {
         a.cargo("build --release -v")
+            .env(RECORDS, "1")
             .env(key, value)
             .with_stderr_does_not_contain("[..]--remap-path-prefix[..]")
             .run();
@@ -206,15 +224,21 @@ fn stock_mode_and_opt_out_do_not_remap() {
 
 #[cargo_test]
 fn explicit_settings_win() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     let (a, _) = two_copies();
     // A user's own remap (or coverage) in RUSTFLAGS: only theirs is passed.
     a.cargo("build --release -v")
+        .env(RECORDS, "1")
         .env("RUSTFLAGS", "--remap-path-prefix=/nowhere=/x")
         .with_stderr_does_not_contain("[..]--remap-path-prefix=[ROOT]/a=.[..]")
         .with_stderr_contains("[..]--remap-path-prefix=/nowhere=/x[..]")
         .run();
     // So does the profile's `trim-paths`.
     a.cargo("build --release -v -Ztrim-paths")
+        .env(RECORDS, "1")
         .masquerade_as_nightly_cargo(&["trim-paths"])
         .env("CARGO_PROFILE_RELEASE_TRIM_PATHS", "object")
         // trim-paths remaps the workspace itself, first; ours would follow
@@ -231,9 +255,14 @@ fn explicit_settings_win() {
 
 #[cargo_test]
 fn identical_at_two_paths() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     let (a, b) = two_copies();
-    a.cargo("build --release").run();
+    a.cargo("build --release").env(RECORDS, "1").run();
     b.cargo("build --release")
+        .env(RECORDS, "1")
         .env("CARGO_FORK_DISABLE", "shared-store")
         .run();
     let (la, lb) = (
@@ -249,7 +278,11 @@ fn identical_at_two_paths() {
     assert!(names.iter().any(|p| p.starts_with("lib1")), "{names:?}");
     assert!(names.iter().any(|p| p.starts_with("genlib")), "{names:?}");
     for ((name, da), (_, db)) in la.iter().zip(&lb) {
-        assert!(!mentions(da, a.root().as_path()), "{} names its checkout", name.display());
+        assert!(
+            !mentions(da, a.root().as_path()),
+            "{} names its checkout",
+            name.display()
+        );
         if IDENTICAL {
             assert!(da == db, "{} differs between the checkouts", name.display());
         }
@@ -257,6 +290,7 @@ fn identical_at_two_paths() {
 
     // Without the deviation the workspace library names its checkout.
     a.cargo("build --release")
+        .env(RECORDS, "1")
         .env("CARGO_FORK_DISABLE", "portable-paths")
         .run();
     let plain = libraries(&a.root().join("target/release/build"));
@@ -270,10 +304,15 @@ fn identical_at_two_paths() {
 
 #[cargo_test]
 fn workspace_units_are_seeded_between_copies() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     let (a, b) = two_copies();
-    a.cargo("build --release").run();
+    a.cargo("build --release").env(RECORDS, "1").run();
     // `b` isn't a git worktree of `a`; `a` recorded itself in CARGO_HOME.
     let mut build = b.cargo("build --release -v");
+    build.env(RECORDS, "1");
     if IDENTICAL {
         build
             .with_stderr_contains("[SEEDED] [..] units from ../../a ([..])")
@@ -285,14 +324,19 @@ fn workspace_units_are_seeded_between_copies() {
     assert_eq!(run(&b, "release"), "42 lib1/src/lib.rs\n");
     // The seeded build is a normal one: nothing to do the second time.
     b.cargo("build --release")
+        .env(RECORDS, "1")
         .with_stderr_does_not_contain("[COMPILING] [..]")
         .run();
 }
 
 #[cargo_test]
 fn changed_sources_are_rebuilt() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     let (a, b) = two_copies();
-    a.cargo("build --release").run();
+    a.cargo("build --release").env(RECORDS, "1").run();
     b.change_file(
         "lib1/src/lib.rs",
         r#"
@@ -301,6 +345,7 @@ fn changed_sources_are_rebuilt() {
         "#,
     );
     let mut build = b.cargo("build --release -v");
+    build.env(RECORDS, "1");
     if IDENTICAL {
         build
             .with_stderr_contains("[SEEDED] [..]")
@@ -314,6 +359,10 @@ fn changed_sources_are_rebuilt() {
 
 #[cargo_test]
 fn units_embedding_their_path_are_not_seeded() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     publish();
     let mk = |at: &str| {
         workspace(project().at(at))
@@ -328,8 +377,9 @@ fn units_embedding_their_path_are_not_seeded() {
     };
     let a = mk("a");
     let b = mk("a-much-longer-path/b");
-    a.cargo("build --release").run();
+    a.cargo("build --release").env(RECORDS, "1").run();
     b.cargo("build --release -v")
+        .env(RECORDS, "1")
         .with_stderr_contains("[..]contains a path of the other checkout[..]")
         .with_stderr_contains("[COMPILING] lib1 v0.5.0 ([..])")
         .run();
@@ -344,8 +394,9 @@ fn units_embedding_their_path_are_not_seeded() {
 #[cargo_test]
 fn mtime_freshness_does_not_seed_path_units() {
     let (a, b) = two_copies();
-    a.cargo("build --release").run();
+    a.cargo("build --release").env(RECORDS, "1").run();
     b.cargo("build --release -v")
+        .env(RECORDS, "1")
         .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .with_stderr_contains("[COMPILING] lib1 v0.5.0 ([..])")
         .with_stderr_contains("[COMPILING] app v0.1.0 ([..])")
@@ -354,6 +405,10 @@ fn mtime_freshness_does_not_seed_path_units() {
 
 #[cargo_test]
 fn dev_workspace_units_are_seeded_between_worktrees_with_opt_in() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
     publish();
     let (p, repo) = git::new_repo("wt0", |p| workspace(p));
     p.cargo("build")
@@ -380,5 +435,8 @@ fn dev_workspace_units_are_seeded_between_worktrees_with_opt_in() {
     build.run();
     let exe = wt1.join(format!("target/debug/app{}", std::env::consts::EXE_SUFFIX));
     let out = std::process::Command::new(&exe).output().unwrap();
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "42 lib1/src/lib.rs\n");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "42 lib1/src/lib.rs\n"
+    );
 }
