@@ -105,7 +105,6 @@ impl Job {
         self.work = f(prev);
     }
 
-    /// Chains the given work by putting it after of our own unit of work.
     /// Fork `early-cutoff`: just before this dirty job starts (its
     /// dependencies have finished), `probe` decides whether it still needs to
     /// run. If not, the job becomes fresh and does `fresh` instead.
@@ -127,6 +126,7 @@ impl Job {
         }
     }
 
+    /// Chains the given work by putting it after of our own unit of work.
     pub fn after(&mut self, next: Work) {
         let prev = mem::replace(&mut self.work, Work::noop());
         self.work = prev.then(next);
