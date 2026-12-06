@@ -155,7 +155,7 @@ fn shim_dir(gctx: &GlobalContext, root: &Path, path: &std::ffi::OsStr) -> Option
 /// Compiler names on `path` worth a shim, mapped to where they were found.
 fn compilers_on(path: &std::ffi::OsStr) -> BTreeMap<String, PathBuf> {
     let mut found = BTreeMap::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = cargo_util::collections::HashSet::default();
     for dir in std::env::split_paths(path) {
         if dir.as_os_str().is_empty() || dir.join(SHIM_MARKER).exists() {
             continue;
