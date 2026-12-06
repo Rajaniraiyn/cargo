@@ -70,6 +70,11 @@ fn main() {
         }
         i += 1;
     }
+    if args.iter().any(|a| a == "-E") && args.iter().any(|a| a == "-v") {
+        // The cache asks for the compiler's own include directories: none.
+        eprintln!("#include <...> search starts here:\nEnd of search list.");
+        return;
+    }
     if !compile {
         if let Some(src) = src {
             print!("{}", fs::read_to_string(src).unwrap());
@@ -114,6 +119,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=NATIVE_FLAGS");
+    println!("cargo:rerun-if-env-changed=NATIVE_PRE_FLAGS");
     println!("cargo:rerun-if-env-changed=NATIVE_EXTRA");
     println!("cargo:rerun-if-changed=include/native.h");
     println!("cargo:rerun-if-changed=src/native.c");
@@ -122,6 +128,9 @@ fn main() {
     std::fs::write(out.join("gen.h"), "int generated;\n").unwrap();
     let mut cmd = Command::new(&cc);
     cmd.arg("-c").arg("src/native.c").arg("-o").arg(out.join("native.o"));
+    for flag in env::var("NATIVE_PRE_FLAGS").unwrap_or_default().split_whitespace() {
+        cmd.arg(flag);
+    }
     cmd.arg("-Iinclude").arg(format!("-I{}", out.display()));
     for flag in env::var("NATIVE_FLAGS").unwrap_or_default().split_whitespace() {
         cmd.arg(flag);
@@ -205,9 +214,10 @@ impl FakeCc {
             let _ = fs::remove_file(&path);
             text.lines().map(|l| l.to_string()).collect()
         };
-        // Leave out the cache's one-time `-v` probe of the compiler.
+        // Leave out the cache's one-time probes of the compiler (`-v`, and
+        // `-E -v` for its include directories).
         let mut cc = take("cc.log");
-        cc.retain(|l| l != "other -v");
+        cc.retain(|l| l != "other -v" && !l.ends_with("-E -v -"));
         (cc, take("objcache.log"))
     }
 
@@ -383,6 +393,75 @@ fn misses_when_header_flags_or_compiler_change() {
         .env("NATIVE_FLAGS", "-DEXTRA")
         .run();
     assert_eq!(cc.compiles(), 1);
+}
+
+/// The object `fake-cc` wrote for the build in `target`.
+fn object_text(p: &Project, target: &str) -> String {
+    fs::read_to_string(find_object(&p.root().join(target))).unwrap()
+}
+
+#[cargo_test]
+fn a_header_shadowed_in_an_earlier_include_dir_misses() {
+    // `-Ishadow` comes before `-Iinclude`, where `native.h` is found. A
+    // `shadow/native.h` appearing later changes what the compiler reads
+    // although no recorded header changed.
+    let cc = FakeCc::new();
+    let p = local_native();
+    let build = |target: &str| {
+        cc.cargo(&p, &format!("build --target-dir {target}"), "default")
+            .env("NATIVE_PRE_FLAGS", "-Ishadow")
+            .run();
+    };
+    build("t1");
+    assert_eq!(cc.compiles(), 1);
+
+    // Nothing shadows: a hit, which checked the probes.
+    build("t2");
+    let (cc_log, cache_log) = cc.take_logs();
+    assert!(
+        !cc_log.iter().any(|l| l.starts_with("compile")),
+        "{cc_log:?}"
+    );
+    assert!(
+        cache_log
+            .iter()
+            .any(|l| l.starts_with("hit\tprobes=") && !l.starts_with("hit\tprobes=0")),
+        "{cache_log:?}"
+    );
+
+    // An unrelated file in the earlier directory changes nothing.
+    fs::create_dir_all(p.root().join("shadow")).unwrap();
+    fs::write(p.root().join("shadow/other.h"), "#define OTHER 1\n").unwrap();
+    build("t3");
+    assert_eq!(cc.compiles(), 0);
+
+    // A shadowing header is a miss, and the object has the new header.
+    fs::write(p.root().join("shadow/native.h"), "#define NATIVE 3\n").unwrap();
+    build("t4");
+    assert_eq!(cc.compiles(), 1);
+    assert!(object_text(&p, "t4").contains("#define NATIVE 3"));
+
+    // Without it, the first result is still good.
+    fs::remove_file(p.root().join("shadow/native.h")).unwrap();
+    build("t5");
+    assert_eq!(cc.compiles(), 0);
+    assert!(object_text(&p, "t5").contains("#define NATIVE 1"));
+}
+
+#[cargo_test]
+fn a_header_next_to_the_source_shadows_include_dirs() {
+    // `#include "native.h"` looks next to `src/native.c` before `-Iinclude`.
+    let cc = FakeCc::new();
+    let p = local_native();
+    cc.cargo(&p, "build --target-dir t1", "default").run();
+    assert_eq!(cc.compiles(), 1);
+    cc.cargo(&p, "build --target-dir t2", "default").run();
+    assert_eq!(cc.compiles(), 0);
+
+    fs::write(p.root().join("src/native.h"), "#define NATIVE 4\n").unwrap();
+    cc.cargo(&p, "build --target-dir t3", "default").run();
+    assert_eq!(cc.compiles(), 1);
+    assert!(object_text(&p, "t3").contains("#define NATIVE 4"));
 }
 
 #[cargo_test]
@@ -679,7 +758,11 @@ fn real_compiler_objects_are_identical() {
     let first = cargo("build --target-dir t1", "");
     assert_eq!(first.matches("miss\tstored").count(), 2, "{first}");
     let second = cargo("build --target-dir t2", "");
-    assert!(second.contains("hit\t\tsrc/a.c"), "{second}");
+    assert!(
+        second.contains("hit\tprobes=") && second.contains("\tsrc/a.c"),
+        "{second}"
+    );
+    assert!(!second.contains("miss\tstored\tsrc/a.c"), "{second}");
     assert!(second.contains("miss\tstored\tsrc/b.c"), "{second}");
     // What the compiler produces without the cache.
     cargo("build --target-dir t3", "native-object-cache");
@@ -702,4 +785,20 @@ fn real_compiler_objects_are_identical() {
     };
     assert_eq!(obj("t2", "a.o"), obj("t3", "a.o"));
     assert_eq!(obj("t1", "a.o"), obj("t3", "a.o"));
+
+    // A `stddef.h` in the package's `include` now comes before the
+    // compiler's own: `a.c` misses.
+    let src = fs::read_dir(paths::cargo_home().join("registry/src"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("realc-0.1.0"))
+        .find(|p| p.exists())
+        .unwrap();
+    fs::write(
+        src.join("include/stddef.h"),
+        "#include_next <stddef.h>\nstruct shadowed { int y; };\n",
+    )
+    .unwrap();
+    let fourth = cargo("build --target-dir t4", "");
+    assert!(fourth.contains("miss\tstored\tsrc/a.c"), "{fourth}");
 }

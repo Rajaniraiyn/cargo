@@ -95,7 +95,7 @@ pub fn parse(family: Family, args: &[OsString]) -> Parsed {
 }
 
 /// gcc/clang options that take the next argument as their value.
-const GNU_SEPARATE: &[&str] = &[
+pub(super) const GNU_SEPARATE: &[&str] = &[
     "-I",
     "-isystem",
     "-iquote",
@@ -399,7 +399,7 @@ const MSVC_PASS_PREFIX: &[(&str, &str)] = &[
 ];
 
 /// `cl.exe` options (exact, after `/` or `-`) that may take their value as the next argument.
-const MSVC_SEPARATE: &[&str] = &["I", "D", "U", "FI", "AI", "FU", "external:I"];
+pub(super) const MSVC_SEPARATE: &[&str] = &["I", "D", "U", "FI", "AI", "FU", "external:I"];
 
 /// `cl.exe` options (exact, after `/` or `-`) that make an invocation uncacheable.
 const MSVC_PASS_EXACT: &[(&str, &str)] = &[

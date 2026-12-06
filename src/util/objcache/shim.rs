@@ -18,13 +18,14 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use filetime::FileTime;
 
 use super::args::{self, Family, Invocation, Parsed};
 use super::bases::{self, Bases};
 use super::scan;
+use super::search::{self, SearchPath};
 use super::store::{Cache, Entry};
 use super::{ENV_BASES, ENV_DIR, ENV_LOG, SHIM_MARKER};
 
@@ -272,7 +273,11 @@ impl Hasher {
 
 /// A cacheable invocation, ready to look up.
 struct Job {
+    /// When the shim started on this job, for the log.
+    started: Instant,
     key: String,
+    compiler: String,
+    env: Vec<(String, String)>,
     cwd: PathBuf,
     /// [`effective_pwd`].
     pwd: Option<String>,
@@ -281,6 +286,7 @@ struct Job {
 }
 
 fn prepare(ctx: &Ctx, real: &Path, inv: &Invocation) -> Result<Job, &'static str> {
+    let started = Instant::now();
     let cwd = std::env::current_dir().map_err(|_| "no working directory")?;
     let env: Vec<(String, String)> = KEY_ENV
         .iter()
@@ -304,7 +310,7 @@ fn prepare(ctx: &Ctx, real: &Path, inv: &Invocation) -> Result<Job, &'static str
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     };
-    field(b"cargo-objcache-v1");
+    field(b"cargo-objcache-v2");
     field(compiler.as_bytes());
     for (i, arg) in inv.args.iter().enumerate() {
         if Some(i) == inv.output_arg {
@@ -335,7 +341,10 @@ fn prepare(ctx: &Ctx, real: &Path, inv: &Invocation) -> Result<Job, &'static str
     }
     field(source.hash.as_bytes());
     Ok(Job {
+        started,
         key: h.finalize().to_hex().to_string(),
+        compiler,
+        env,
         cwd,
         pwd,
         msvc,
@@ -354,17 +363,32 @@ fn effective_pwd(cwd: &Path) -> Option<String> {
 
 impl Job {
     fn run(mut self, ctx: &Ctx, real: &Path, inv: &Invocation) -> i32 {
-        if let Some(code) = self.replay(ctx, inv) {
-            ctx.log("hit", "", &inv.source);
+        if let Some((code, probes, probe_time)) = self.replay(ctx, inv) {
+            let detail = format!(
+                "probes={probes} probe_us={} hit_us={}",
+                probe_time.as_micros(),
+                self.started.elapsed().as_micros()
+            );
+            ctx.log("hit", &detail, &inv.source);
             return code;
         }
         self.compile(ctx, real, inv)
     }
 
-    /// Replays a cached result, if one matches. `None` means compile.
-    fn replay(&mut self, ctx: &Ctx, inv: &Invocation) -> Option<i32> {
+    /// Replays a cached result, if one matches, with the number of
+    /// negative probes it took and their time. `None` means compile.
+    fn replay(&mut self, ctx: &Ctx, inv: &Invocation) -> Option<(i32, usize, Duration)> {
+        let mut probes = 0;
+        let mut probe_time = Duration::ZERO;
         for entry in ctx.cache.entries(&self.key) {
             if !self.pins_match(ctx, inv, &entry) || !self.deps_match(ctx, &entry) {
+                continue;
+            }
+            probes += entry.absent.len();
+            let t = Instant::now();
+            let absent = self.still_absent(ctx, &entry);
+            probe_time += t.elapsed();
+            if !absent {
                 continue;
             }
             let stdout = ctx.bases.expand(&entry.stdout)?;
@@ -393,7 +417,7 @@ impl Job {
             let _ = io::stdout().write_all(stdout.as_bytes());
             let _ = io::stderr().write_all(stderr.as_bytes());
             ctx.cache.touch(&self.key, &entry);
-            return Some(0);
+            return Some((0, probes, probe_time));
         }
         None
     }
@@ -423,6 +447,18 @@ impl Job {
                 .info(&self.cwd.join(path))
                 .is_some_and(|i| &i.hash == hash)
         })
+    }
+
+    /// Whether no file has appeared that would shadow one of the entry's headers.
+    fn still_absent(&self, ctx: &Ctx, entry: &Entry) -> bool {
+        let mut paths = Vec::with_capacity(entry.absent.len());
+        for p in &entry.absent {
+            let Some(p) = ctx.bases.expand(p) else {
+                return false;
+            };
+            paths.push(self.cwd.join(p));
+        }
+        search::all_absent(paths.iter().map(|p| p.as_path()))
     }
 
     /// Runs the compiler (asking it for the files it reads) and stores the result.
@@ -466,7 +502,7 @@ impl Job {
         let _ = io::stderr().write_all(&out.stderr);
         let code = exit_code(out.status);
         if code == 0 {
-            match self.store(ctx, inv, &deps_file, start, &out.stdout, &out.stderr) {
+            match self.store(ctx, real, inv, &deps_file, start, &out.stdout, &out.stderr) {
                 Ok(()) => ctx.log("miss", "stored", &inv.source),
                 Err(why) => ctx.log("miss", &format!("not stored: {why}"), &inv.source),
             }
@@ -480,6 +516,7 @@ impl Job {
     fn store(
         &mut self,
         ctx: &Ctx,
+        real: &Path,
         inv: &Invocation,
         deps_file: &Path,
         start: SystemTime,
@@ -497,7 +534,7 @@ impl Job {
         }
         let date_epoch = std::env::var_os("SOURCE_DATE_EPOCH").is_some();
         let mut deps = Vec::with_capacity(listed.len() + 1);
-        for dep in std::iter::once(inv.source.clone()).chain(listed) {
+        for dep in std::iter::once(inv.source.clone()).chain(listed.iter().cloned()) {
             let abs = self.cwd.join(&dep);
             let modified = fs::metadata(&abs)
                 .and_then(|m| m.modified())
@@ -520,6 +557,13 @@ impl Job {
                 deps.push(entry);
             }
         }
+
+        let search = SearchPath::new(&ctx.cache, real, &self.compiler, inv, &self.cwd, &self.env)?;
+        let read = |p: &Path| fs::read(p).map_err(|_| format!("{} unreadable", p.display()));
+        let absent = search::negatives(&search, &self.cwd, &inv.source, &listed, start, read)?
+            .iter()
+            .map(|p| ctx.bases.normalize(&p.to_string_lossy()))
+            .collect();
 
         let output = self.cwd.join(&inv.output);
         let obj = fs::read(&output).map_err(|_| "object unreadable")?;
@@ -600,6 +644,7 @@ impl Job {
                     stdout: ctx.bases.normalize(stdout),
                     stderr: ctx.bases.normalize(stderr),
                     depfile,
+                    absent,
                 },
             )
             .map_err(|e| format!("storing manifest: {e}"))

@@ -56,6 +56,9 @@ pub struct Entry {
     pub stderr: String,
     /// The dependency file the caller asked for, normalized.
     pub depfile: Option<String>,
+    /// Paths that didn't exist and would have shadowed a header (see
+    /// `search`), normalized; the entry only matches while none exist.
+    pub absent: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -73,6 +76,36 @@ pub struct Probe {
     pub installed_dir: Option<String>,
     /// `cl.exe` version (`19.38` → `(19, 38)`).
     pub msvc_version: Option<(u32, u32)>,
+}
+
+/// A compiler's own include directories, in search order.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImplicitDirs {
+    pub dirs: Vec<String>,
+    /// macOS framework directories (`<dir>/<Name>.framework/Headers/...`).
+    pub frameworks: Vec<String>,
+}
+
+/// The `#include <...>` list of `-E -v` output (with no `-I`, `-isystem` or
+/// `-idirafter` given, so all of it is the compiler's own).
+pub fn parse_search_list(stderr: &str) -> Option<ImplicitDirs> {
+    let mut lines = stderr.lines();
+    lines.find(|l| l.starts_with("#include <...> search starts here:"))?;
+    let mut dirs = ImplicitDirs::default();
+    for line in lines {
+        if line.starts_with("End of search list.") {
+            return Some(dirs);
+        }
+        let line = line.trim();
+        if let Some(fw) = line.strip_suffix(" (framework directory)") {
+            dirs.frameworks.push(fw.to_string());
+        } else if line.ends_with(" (headermap)") {
+            return None;
+        } else if !line.is_empty() {
+            dirs.dirs.push(line.to_string());
+        }
+    }
+    None
 }
 
 impl Cache {
@@ -193,6 +226,71 @@ impl Cache {
             }
         }
         Some((id.finalize().to_hex().to_string(), probe))
+    }
+
+    /// The directories a gcc-style compiler searches on its own (after `-I`
+    /// and `-isystem`, before `-idirafter`) for `lang` with `args` (the
+    /// options that can change them), from `<compiler> -x <lang> -E -v -`,
+    /// cached per compiler, language, options and environment.
+    pub fn implicit_dirs(
+        &self,
+        real: &Path,
+        compiler_id: &str,
+        lang: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<ImplicitDirs, String> {
+        let mut h = blake3::Hasher::new();
+        let mut field = |b: &[u8]| {
+            h.update(&(b.len() as u64).to_le_bytes());
+            h.update(b);
+        };
+        field(b"implicit-dirs-v1");
+        field(compiler_id.as_bytes());
+        field(lang.as_bytes());
+        for a in args {
+            field(a.as_bytes());
+        }
+        if args.iter().any(|a| a.contains(['/', '\\'])) {
+            // Relative paths in options are relative to the working directory.
+            field(cwd.to_string_lossy().as_bytes());
+        }
+        for (k, v) in env {
+            field(k.as_bytes());
+            field(v.as_bytes());
+        }
+        let path = self
+            .dir("c")
+            .join(format!("dirs-{}", h.finalize().to_hex()));
+        if let Some(dirs) = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ImplicitDirs>(&b).ok())
+        {
+            return Ok(dirs);
+        }
+        let out = Command::new(real)
+            .args(args)
+            .args(["-x", lang, "-E", "-v", "-"])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .env_remove(super::ENV_DIR)
+            .output()
+            .map_err(|e| format!("could not run the compiler: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let dirs = out
+            .status
+            .success()
+            .then(|| parse_search_list(&stderr))
+            .flatten()
+            .ok_or_else(|| {
+                let last = stderr.lines().last().unwrap_or("");
+                format!("could not list the compiler's include directories ({args:?}): {last}")
+            })?;
+        let _ = serde_json::to_vec(&dirs).map(|j| write_atomic(&path, &j));
+        Ok(dirs)
     }
 
     /// Deletes least recently used objects and manifests until the cache is
@@ -365,6 +463,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_list() {
+        let gcc = "Using built-in specs.\n#include \"...\" search starts here:\n\
+                   #include <...> search starts here:\n /usr/lib/gcc/x/16/include\n /usr/include\n\
+                   End of search list.\n";
+        assert_eq!(
+            parse_search_list(gcc).unwrap(),
+            ImplicitDirs {
+                dirs: vec!["/usr/lib/gcc/x/16/include".into(), "/usr/include".into()],
+                frameworks: vec![],
+            }
+        );
+        let clang = "#include <...> search starts here:\n /sdk/usr/include\n\
+                     /sdk/System/Library/Frameworks (framework directory)\nEnd of search list.\n";
+        let dirs = parse_search_list(clang).unwrap();
+        assert_eq!(dirs.frameworks, ["/sdk/System/Library/Frameworks"]);
+        assert_eq!(parse_search_list("no list"), None);
+        assert_eq!(
+            parse_search_list("#include <...> search starts here:\n /a\n"),
+            None
+        );
+    }
+
+    #[test]
     fn sizes() {
         assert_eq!(parse_size("5G"), Some(5 << 30));
         assert_eq!(parse_size("500 MiB"), Some(500 << 20));
@@ -393,6 +514,7 @@ mod tests {
             stdout: String::new(),
             stderr: "warning".into(),
             depfile: None,
+            absent: vec![],
         };
         assert!(cache.entries(&key).is_empty());
         cache.add_entry(&key, entry("1")).unwrap();

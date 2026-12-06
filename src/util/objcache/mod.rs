@@ -84,6 +84,7 @@ pub mod args;
 pub mod bases;
 mod inject;
 pub mod scan;
+pub mod search;
 mod shim;
 pub mod store;
 
