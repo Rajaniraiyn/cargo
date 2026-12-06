@@ -364,6 +364,68 @@ Status: adopted
   - **gdb on a seeded copy:** sources resolve to the copy's own files,
     including its generated `OUT_DIR` file.
 
+## Results (2026-12-06, Linux btrfs, i7-13620H, `--jobs 4`, rustc 1.100.1)
+
+The machine was shared and noisy: load around 20, and wall and CPU times
+moved by 2x between repeats. Bytes written and disk use are stable, so trust
+them more than the times.
+
+**Path independence (`bench.py -s paths`).** ripgrep built at two paths of
+different lengths, two runs:
+
+| Variant | Portable units identical | Name their checkout | Depend on one that does |
+|---|---|---|---|
+| fork-stock | 50 (+1 differs: rustversion) | 11 | 1 |
+| fork (default) | 51 | 11 | 1 |
+| fork + `portable-debuginfo` | 63 of 63 | 0 | 0 |
+
+- **fork-stock's one difference is rustversion.** It is a proc macro whose
+  compressed metadata names its `OUT_DIR`, so the path search can't see it.
+  That is what the `IncludesGenerated` rule now catches when seeding.
+- **The 11 that name their checkout in the default tier** are dev workspace
+  and dependency units with debuginfo, which aren't remapped by default.
+
+**Each extra worktree after the first (`-s worktrees`):**
+
+| ripgrep | Wall | CPU | Written | Disk added |
+|---|---|---|---|---|
+| stock | 18–34 s | 58–85 s | 484 MB | 0.38 GB |
+| fork-stock | 9–17 s | 29–56 s | 426 MB | 0.33 GB |
+| fork | 8–49 s | 20–49 s | 239–258 MB | 0.29–0.31 GB |
+| fork + `portable-debuginfo` | 1.0–1.8 s | 0.5–0.7 s | 1 MB | 0.08–0.15 GB |
+
+| cargo (one run, 3 worktrees) | Wall | CPU | Written | Disk added |
+|---|---|---|---|---|
+| fork-stock | 174–175 s | 420–444 s | 3.56 GB | 2.79 GB |
+| fork | 68–93 s | 141–159 s | 2.21 GB | 2.43 GB |
+| fork + `portable-debuginfo` | 54–57 s | 98–100 s | 1.95 GB | 2.46 GB |
+
+- **ripgrep:** in the default tier, workspace units (dev, with debuginfo)
+  are still rebuilt. Proc macros and build scripts are now seeded too.
+  - With `portable-debuginfo`, the whole build is seeded; only the binary is
+    hardlinked again.
+  - The fork's slower walls in the second run were concurrent load: its
+    first worktree also took 40 s, against 17 s for fork-stock.
+- **cargo:** with `portable-debuginfo`, 362 units were seeded, but 8 were
+  rebuilt:
+  - `curl-sys` and `libnghttp2-sys`, whose build scripts compile C. The
+    objects and the build-script output name `OUT_DIR`; this is the same as
+    phase 1, and the C/C++ object cache work may change it.
+  - `curl`, `git2-curl`, the gix crates on top of them, and the `cargo`
+    crate itself.
+
+  The `cargo` crate's debug library and binaries are most of the bytes
+  written. That is also why its disk use doesn't drop.
+- **`worktrees-parallel`:** no change. All variants take about 31–42 s and
+  300 CPU-s for ripgrep, and 327–352 s and 2000–2140 CPU-s for cargo.
+  Seeding only applies to a new build dir when another checkout already has
+  a finished build, and no worktree has one when they all start at once.
+- **`check` all worktrees after an edit:** unchanged within noise. The edit
+  invalidates the same units everywhere.
+
+**Stock mode** (`-s identity`, upstream at the merge base against the fork
+with `CARGO_FORK_MODE=stock`): see the pull request.
+
 ## Platforms
 
 - **Linux:** everything above was measured and tested here (btrfs, rustc
