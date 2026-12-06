@@ -269,6 +269,8 @@ impl Hasher {
 struct Job {
     key: String,
     cwd: PathBuf,
+    /// [`effective_pwd`].
+    pwd: Option<String>,
     msvc: bool,
     hasher: Hasher,
 }
@@ -318,6 +320,10 @@ fn prepare(ctx: &Ctx, real: &Path, inv: &Invocation) -> Result<Job, &'static str
     }
     field(b"cwd");
     field(ctx.bases.normalize(&cwd.to_string_lossy()).as_bytes());
+    // gcc and clang record `$PWD` instead of the physical directory when it
+    // names the working directory through a symlink.
+    let pwd = effective_pwd(&cwd);
+    field(pwd.as_deref().unwrap_or("").as_bytes());
     for (k, v) in &env {
         field(k.as_bytes());
         field(v.as_bytes());
@@ -326,9 +332,19 @@ fn prepare(ctx: &Ctx, real: &Path, inv: &Invocation) -> Result<Job, &'static str
     Ok(Job {
         key: h.finalize().to_hex().to_string(),
         cwd,
+        pwd,
         msvc,
         hasher,
     })
+}
+
+/// `$PWD`, if it is another spelling of `cwd` (through a symlink).
+fn effective_pwd(cwd: &Path) -> Option<String> {
+    let pwd = std::env::var("PWD").ok()?;
+    if Path::new(&pwd) == cwd {
+        return None;
+    }
+    (fs::canonicalize(&pwd).ok()? == fs::canonicalize(cwd).ok()?).then_some(pwd)
 }
 
 impl Job {
@@ -529,6 +545,24 @@ impl Job {
             .any(|s| scan::contains(&scanned, s.as_bytes(), bases::IGNORE_CASE));
         if names_output {
             pins.push((OUTPUT_PIN.to_string(), self.output_pin(ctx, inv)));
+        }
+        // The working directory spelled as `$PWD` stands for every directory
+        // that contains it.
+        let names_pwd = self
+            .pwd
+            .as_ref()
+            .is_some_and(|p| scan::contains(&scanned, p.as_bytes(), bases::IGNORE_CASE));
+        if names_pwd {
+            let cwd = fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+            for base in ctx.bases.iter() {
+                let contains_cwd = [Some(&base.given), base.canon.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|b| self.cwd.starts_with(b) || cwd.starts_with(b));
+                if contains_cwd && !pins.iter().any(|(r, _)| *r == base.role) {
+                    pins.push((base.role.clone(), base.given.clone()));
+                }
+            }
         }
         pins.sort();
 
