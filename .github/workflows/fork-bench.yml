@@ -59,7 +59,7 @@ jobs:
           python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os, re
           src = open("fork/bench/bench.py").read()
-          known = json.loads(re.search(r"^SCENARIOS = (\[.*\])", src, re.M).group(1).replace("'", '"'))
+          known = json.loads(re.search(r"^SCENARIOS = (\[.*?\])", src, re.M | re.S).group(1).replace("'", '"'))
           split = lambda v: [x.strip() for x in v.split(",") if x.strip()]
           scenarios = known if os.environ["SCENARIOS"].strip() == "all" else split(os.environ["SCENARIOS"])
           oses = split(os.environ["OSES"])
@@ -188,8 +188,11 @@ jobs:
           path: results
           merge-multiple: true
       - run: |
+          shopt -s nullglob
+          files=(results/*.jsonl)
+          if [ ${#files[@]} -eq 0 ]; then echo "No results: every shard failed" >> "$GITHUB_STEP_SUMMARY"; exit 1; fi
           { echo "## Benchmarks (${{ github.ref_name }} @ ${GITHUB_SHA::9})"; echo;
-            python3 -I fork/bench/bench.py report --markdown results/*.jsonl; } >> "$GITHUB_STEP_SUMMARY"
+            python3 -I fork/bench/bench.py report --markdown "${files[@]}"; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: bench-report

@@ -121,7 +121,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NATIVE_FLAGS");
     println!("cargo:rerun-if-env-changed=NATIVE_PRE_FLAGS");
     println!("cargo:rerun-if-env-changed=NATIVE_EXTRA");
-    println!("cargo:rerun-if-changed=include/native.h");
+    println!("cargo:rerun-if-changed=inc/native.h");
     println!("cargo:rerun-if-changed=src/native.c");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cc = env::var("NATIVE_CC").unwrap_or_else(|_| "fake-cc".to_string());
@@ -131,7 +131,7 @@ fn main() {
     for flag in env::var("NATIVE_PRE_FLAGS").unwrap_or_default().split_whitespace() {
         cmd.arg(flag);
     }
-    cmd.arg("-Iinclude").arg(format!("-I{}", out.display()));
+    cmd.arg("-Iinc").arg(format!("-I{}", out.display()));
     for flag in env::var("NATIVE_FLAGS").unwrap_or_default().split_whitespace() {
         cmd.arg(flag);
     }
@@ -140,7 +140,7 @@ fn main() {
         // Invocations the cache must pass through.
         assert!(Command::new(&cc).arg("-E").arg("src/native.c").output().unwrap().status.success());
         assert!(Command::new(&cc).arg(out.join("native.o")).arg("-o").arg(out.join("lib")).status().unwrap().success());
-        let both = Command::new(&cc).args(["-Iinclude", "-c", "src/native.c", "src/native.c", "-o"]).arg(out.join("x.o")).status();
+        let both = Command::new(&cc).args(["-Iinc", "-c", "src/native.c", "src/native.c", "-o"]).arg(out.join("x.o")).status();
         assert!(both.unwrap().success());
     }
     // Cargo doesn't show dependencies' `cargo:warning`s, so report in a file.
@@ -244,7 +244,7 @@ fn native_package(name: &str) -> Package {
     pkg.file("build.rs", BUILD_RS)
         .file("src/lib.rs", "")
         .file("src/native.c", NATIVE_C)
-        .file("include/native.h", NATIVE_H);
+        .file("inc/native.h", NATIVE_H);
     pkg
 }
 
@@ -275,7 +275,7 @@ fn local_native() -> Project {
         .file("build.rs", BUILD_RS)
         .file("src/main.rs", "fn main() {}")
         .file("src/native.c", NATIVE_C)
-        .file("include/native.h", NATIVE_H)
+        .file("inc/native.h", NATIVE_H)
         .build()
 }
 
@@ -360,14 +360,14 @@ fn misses_when_header_flags_or_compiler_change() {
     assert_eq!(cc.compiles(), 1);
 
     // A header changes.
-    p.change_file("include/native.h", "#define NATIVE 2\n");
+    p.change_file("inc/native.h", "#define NATIVE 2\n");
     cc.cargo(&p, "build", "default").run();
     assert_eq!(cc.compiles(), 1);
     let obj = fs::read_to_string(find_object(&p.root().join("target"))).unwrap();
     assert!(obj.contains("#define NATIVE 2"), "{obj}");
 
     // ...and changes back: the first result is still cached.
-    p.change_file("include/native.h", NATIVE_H);
+    p.change_file("inc/native.h", NATIVE_H);
     cc.cargo(&p, "build", "default").run();
     assert_eq!(cc.compiles(), 0);
     let obj = fs::read_to_string(find_object(&p.root().join("target"))).unwrap();
@@ -402,7 +402,7 @@ fn object_text(p: &Project, target: &str) -> String {
 
 #[cargo_test]
 fn a_header_shadowed_in_an_earlier_include_dir_misses() {
-    // `-Ishadow` comes before `-Iinclude`, where `native.h` is found. A
+    // `-Ishadow` comes before `-Iinc`, where `native.h` is found. A
     // `shadow/native.h` appearing later changes what the compiler reads
     // although no recorded header changed.
     let cc = FakeCc::new();
@@ -450,7 +450,7 @@ fn a_header_shadowed_in_an_earlier_include_dir_misses() {
 
 #[cargo_test]
 fn a_header_next_to_the_source_shadows_include_dirs() {
-    // `#include "native.h"` looks next to `src/native.c` before `-Iinclude`.
+    // `#include "native.h"` looks next to `src/native.c` before `-Iinc`.
     let cc = FakeCc::new();
     let p = local_native();
     cc.cargo(&p, "build --target-dir t1", "default").run();
@@ -486,7 +486,7 @@ fn objects_naming_their_directory_are_not_shared() {
         .file("build.rs", BUILD_RS)
         .file("src/main.rs", "fn main() {}")
         .file("src/native.c", NATIVE_C)
-        .file("include/native.h", NATIVE_H)
+        .file("inc/native.h", NATIVE_H)
         .build();
     cc.cargo(&b, "build", "default")
         .env("NATIVE_FLAGS", "-g")
@@ -549,7 +549,7 @@ fn header_in_out_dir() {
             "src/native.c",
             "#include \"native.h\"\n#include \"gen.h\"\nint native(void) { return NATIVE; }\n",
         )
-        .file("include/native.h", NATIVE_H)
+        .file("inc/native.h", NATIVE_H)
         .build();
     cc.cargo(&p, "build", "default").run();
     assert_eq!(cc.compiles(), 1);
@@ -597,7 +597,7 @@ fn failed_compiles_and_warnings() {
     let cc = FakeCc::new();
     let p = local_native();
     // Warnings are replayed on a hit.
-    p.change_file("include/native.h", "#define NATIVE 1\n#warning\n");
+    p.change_file("inc/native.h", "#define NATIVE 1\n#warning\n");
     cc.cargo(&p, "build -vv", "default")
         .with_stderr_contains("[..]careful[..]")
         .run();
@@ -608,7 +608,7 @@ fn failed_compiles_and_warnings() {
     assert_eq!(cc.compiles(), 0);
 
     // Errors are never cached.
-    p.change_file("include/native.h", "#error\n");
+    p.change_file("inc/native.h", "#error\n");
     for _ in 0..2 {
         cc.cargo(&p, "build", "default")
             .with_status(101)
@@ -719,7 +719,7 @@ fn real_compiler_objects_are_identical() {
             std::fs::write(out.join("gen.h"), "struct gen { int v; };\nstatic inline int gen_v(struct gen g) { return g.v; }\n").unwrap();
             for name in ["a", "b"] {
                 let status = Command::new("cc")
-                    .args(["-c", "-g", "-O0", "-fPIC", "-Iinclude"])
+                    .args(["-c", "-g", "-O0", "-fPIC", "-Iinc"])
                     .arg(format!("-I{}", out.display()))
                     .arg(format!("src/{name}.c"))
                     .arg("-o")
@@ -733,7 +733,7 @@ fn real_compiler_objects_are_identical() {
     Package::new("realc", "0.1.0")
         .file("build.rs", build)
         .file("src/lib.rs", "")
-        .file("include/a.h", "struct a { int x; };\n")
+        .file("inc/a.h", "struct a { int x; };\n")
         .file(
             "src/a.c",
             "#include \"a.h\"\n#include <stddef.h>\nint a_x(struct a v) { return v.x; }\n",
@@ -795,7 +795,7 @@ fn real_compiler_objects_are_identical() {
         .find(|p| p.exists())
         .unwrap();
     fs::write(
-        src.join("include/stddef.h"),
+        src.join("inc/stddef.h"),
         "#include_next <stddef.h>\nstruct shadowed { int y; };\n",
     )
     .unwrap();
