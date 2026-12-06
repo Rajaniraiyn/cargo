@@ -551,6 +551,7 @@ fn verbose_file_lock_blocking() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("BLOCKING", "1")
+        .env("CARGO_FORK_DISABLE", "locking")
         .spawn()
         .unwrap();
 
@@ -563,6 +564,7 @@ fn verbose_file_lock_blocking() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("BLOCKING", "0")
+        .env("CARGO_FORK_DISABLE", "locking")
         .spawn()
         .unwrap();
 

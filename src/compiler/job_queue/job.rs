@@ -86,6 +86,12 @@ impl Job {
         self.work = next.then(prev);
     }
 
+    /// Replaces this job's work with `f(work)`, keeping its freshness.
+    pub fn map_work(&mut self, f: impl FnOnce(Work) -> Work) {
+        let prev = mem::replace(&mut self.work, Work::noop());
+        self.work = f(prev);
+    }
+
     /// Chains the given work by putting it after of our own unit of work.
     pub fn after(&mut self, next: Work) {
         let prev = mem::replace(&mut self.work, Work::noop());
