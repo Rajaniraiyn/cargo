@@ -383,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "uses Unix absolute paths")]
     fn dep_info_sources() {
         let home = [PathBuf::from("/h/registry/src")];
         let gen_ = [PathBuf::from("/wt0/target")];

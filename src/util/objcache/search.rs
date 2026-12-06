@@ -1002,7 +1002,13 @@ mod tests {
         let neg = negatives(&sp, root, "src/x.c", &deps, later, read).unwrap();
         let rel: Vec<_> = neg
             .iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_str().unwrap().to_string())
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/")
+            })
             .collect();
         assert_eq!(
             rel,
