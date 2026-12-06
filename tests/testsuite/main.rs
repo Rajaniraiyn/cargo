@@ -108,6 +108,7 @@ mod fork_fast_rustc;
 mod fork_freshness;
 mod fork_job_pool;
 mod fork_locking;
+mod fork_portable_paths;
 mod fork_worktree_seed;
 mod freshness;
 mod freshness_checksum;

@@ -11,7 +11,8 @@
 //!   like it was built here.
 //! - rustc's `.d` files next to a compiled unit. Cargo reads them once, right
 //!   after rustc runs, so they are only rewritten for tidiness. Every source
-//!   they list must be in `CARGO_HOME`, or generated in the build directory.
+//!   they list must be in `CARGO_HOME`, generated in the build directory, or,
+//!   for workspace units, in the other workspace (rewritten to this one).
 //!
 //! A build script's `OUT_DIR` files are checked like everything else: a C
 //! object compiled into it names its own path. Split paths in debuginfo are
@@ -23,6 +24,7 @@ use std::path::{Component, Path, PathBuf};
 
 use memchr::memmem::Finder;
 
+use super::Roots;
 use crate::compiler::Unit;
 use crate::util::materialize::FileKind;
 
@@ -43,8 +45,10 @@ pub enum Skip {
     Link,
     /// It names a path of the other checkout.
     MentionsCheckout,
-    /// rustc read a file that is not in `CARGO_HOME`.
+    /// rustc read a file outside `CARGO_HOME` (and the workspace).
     ReadsOutside,
+    /// It includes generated code by a path that isn't remapped.
+    IncludesGenerated,
 }
 
 impl Skip {
@@ -57,7 +61,8 @@ impl Skip {
             Skip::Incomplete => "incomplete in the other checkout",
             Skip::Link => "contains a symbolic link",
             Skip::MentionsCheckout => "contains a path of the other checkout",
-            Skip::ReadsOutside => "reads files outside CARGO_HOME",
+            Skip::ReadsOutside => "reads files outside CARGO_HOME and the workspace",
+            Skip::IncludesGenerated => "includes generated code by its absolute path",
         }
     }
 }
@@ -160,8 +165,8 @@ pub fn inspect(
     dir: &Path,
     unit: &Unit,
     needles: &Needles,
-    pinned_roots: &[PathBuf],
-    generated_roots: &[PathBuf],
+    roots: &Roots<'_>,
+    generated_remapped: bool,
 ) -> io::Result<Result<Inspected, Skip>> {
     let is_run = unit.mode.is_run_custom_build();
     let mut dirs = Vec::new();
@@ -211,8 +216,15 @@ pub fn inspect(
                 Treatment::ScriptOutput
             } else if !is_run && in_out && name.ends_with(".d") {
                 let text = fs::read_to_string(&path)?;
-                if !sources_pinned(&text, pinned_roots, generated_roots) {
+                if !sources_pinned(&text, roots) {
                     return Ok(Err(Skip::ReadsOutside));
+                }
+                // Code included from `OUT_DIR` is named by its absolute path
+                // unless the unit was remapped with the build dir inside the
+                // workspace. The search for the path above can't see it in a
+                // proc macro's or dylib's compressed metadata.
+                if !generated_remapped && reads_generated(&text, roots) {
+                    return Ok(Err(Skip::IncludesGenerated));
                 }
                 Treatment::DepInfo
             } else {
@@ -294,18 +306,40 @@ fn fingerprint_complete(dir: &Path) -> io::Result<bool> {
     Ok(hashes > 0)
 }
 
-/// Whether every source in a rustc `.d` file is in `CARGO_HOME` or generated in
-/// the other build directory. rustc writes an empty rule for each source.
-fn sources_pinned(text: &str, pinned_roots: &[PathBuf], generated_roots: &[PathBuf]) -> bool {
+/// Whether every source in a rustc `.d` file is in `CARGO_HOME`, generated in
+/// the other build directory or, for workspace units, in the other workspace.
+/// rustc writes an empty rule for each source.
+fn sources_pinned(text: &str, roots: &Roots<'_>) -> bool {
     text.lines()
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.strip_suffix(':'))
         .all(|source| {
+            let source = Path::new(&source.replace("\\ ", " ")).to_path_buf();
+            // Workspace members are compiled with paths relative to the
+            // workspace root, rustc's working directory.
+            let source = match roots.rel_base {
+                Some(base) if source.is_relative() => base.join(source),
+                _ => source,
+            };
+            let source = normalize(&source);
+            source.is_absolute()
+                && roots
+                    .pinned
+                    .iter()
+                    .chain(roots.generated)
+                    .chain(roots.workspace)
+                    .any(|root| source.starts_with(root))
+        })
+}
+
+/// Whether a rustc `.d` file lists a source generated in the other build dir.
+fn reads_generated(text: &str, roots: &Roots<'_>) -> bool {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_suffix(':'))
+        .any(|source| {
             let source = normalize(Path::new(&source.replace("\\ ", " ")));
-            pinned_roots
-                .iter()
-                .chain(generated_roots)
-                .any(|root| source.starts_with(root))
+            roots.generated.iter().any(|root| source.starts_with(root))
         })
 }
 
@@ -355,8 +389,30 @@ mod tests {
         let ok = "/wt0/target/debug/build/a/1/out/liba.rlib: /h/registry/src/a/lib.rs\n\n\
                   /h/registry/src/a/lib.rs:\n/wt0/target/debug/build/a/2/out/gen.rs:\n\
                   # env-dep:OUT_DIR=/wt0/target\n";
-        assert!(sources_pinned(ok, &home, &gen_));
+        let roots = Roots {
+            pinned: &home,
+            generated: &gen_,
+            workspace: &[],
+            rel_base: None,
+        };
+        assert!(sources_pinned(ok, &roots));
+        assert!(reads_generated(ok, &roots));
+        assert!(!reads_generated(
+            "x: y\n\n/h/registry/src/a/lib.rs:\n",
+            &roots
+        ));
         let bad = "x: y\n\n/h/registry/src/a/../../../../wt0/src/x.rs:\n";
-        assert!(!sources_pinned(bad, &home, &gen_));
+        assert!(!sources_pinned(bad, &roots));
+        // A relative source is only understood for workspace units.
+        let rel = "x: y\n\nsrc/lib.rs:\n";
+        assert!(!sources_pinned(rel, &roots));
+        let ws = [PathBuf::from("/wt0")];
+        let roots = Roots {
+            workspace: &ws,
+            rel_base: Some(Path::new("/wt0")),
+            ..roots
+        };
+        assert!(sources_pinned(rel, &roots));
+        assert!(!sources_pinned("x: y\n\n../elsewhere/lib.rs:\n", &roots));
     }
 }
