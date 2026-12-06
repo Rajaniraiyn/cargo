@@ -311,3 +311,74 @@ fn check_without_build_is_unchanged() {
         )
         .run();
 }
+
+#[cargo_test]
+fn check_all_targets_after_test_build() {
+    // rust-analyzer's flycheck (`check --all-targets`) after `cargo test`:
+    // unit tests, integration tests and binaries come from the test build.
+    let p = workspace();
+    p.change_file(
+        "tests/it.rs",
+        "#[test] fn it() { assert!(std::path::Path::new(env!(\"CARGO_BIN_EXE_foo\")).exists()); }",
+    );
+    p.cargo("test --no-run")
+        .env("CARGO_FORK_MODE", "default")
+        .run();
+    let stderr = stderr_of(
+        p.cargo("check --all-targets --message-format=json -v")
+            .env("CARGO_FORK_MODE", "default"),
+    );
+    assert_eq!(rustc_calls(&stderr), 0, "{stderr}");
+    // `check --tests` has no binaries in its graph, so the integration test
+    // can't be matched to the test build's and is checked; the rest is reused.
+    let stderr = stderr_of(
+        p.cargo("check --tests -v")
+            .env("CARGO_FORK_MODE", "default"),
+    );
+    assert_eq!(rustc_calls(&stderr), 1, "{stderr}");
+    assert!(stderr.contains("rustc --crate-name it "), "{stderr}");
+}
+
+#[cargo_test]
+fn doc_with_artifact_dep_is_stable() {
+    // The command itself builds a unit that is the twin of one of its check
+    // units: it is used from the first run on, so the second run is fresh.
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                resolver = "2"
+
+                [dependencies.bar]
+                path = "bar"
+                artifact = "bin"
+                lib = true
+            "#,
+        )
+        .file("src/lib.rs", "extern crate bar; pub fn foo() {}")
+        .file(
+            "bar/Cargo.toml",
+            &cargo_test_support::basic_manifest("bar", "0.0.1"),
+        )
+        .file("bar/src/lib.rs", "pub fn bar() {}")
+        .file("bar/src/main.rs", "fn main() {}")
+        .build();
+    p.cargo("doc -Zbindeps")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .env("CARGO_FORK_MODE", "default")
+        .run();
+    p.cargo("doc -Zbindeps")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .env("CARGO_FORK_MODE", "default")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[GENERATED] [ROOT]/foo/target/doc/foo/index.html
+
+"#]])
+        .run();
+    assert!(p.root().join("target/doc/bar/index.html").is_file());
+}

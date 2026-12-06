@@ -310,6 +310,9 @@ fn cargo_compile_git_dep_pull_request() {
     project
         .cargo("check")
         .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
+        // Fork: `cross-command-reuse` would reuse the build units instead of
+        // checking; this test is about the fetch, so pin stock behaviour.
+        .env("CARGO_FORK_DISABLE", "cross-command-reuse")
         .with_stderr_data(str![[r#"
 [UPDATING] git repository `[ROOTURL]/dep1`
 ...

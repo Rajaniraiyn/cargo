@@ -61,7 +61,9 @@ use crate::compiler::build_runner::BuildRunner;
 use crate::compiler::unit_graph::{UnitDep, UnitGraph};
 use crate::compiler::{BuildContext, CompileMode, Unit, UnitIndex, UnitInterner, UserIntent};
 use crate::fork::Deviation;
+use crate::util::Unhashed;
 use crate::util::errors::CargoResult;
+use crate::workspace::profiles::UnitFor;
 
 use super::{custom_build, fingerprint, lto};
 
@@ -123,18 +125,22 @@ fn applies(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
 fn twin_mode(bcx: &BuildContext<'_, '_>, unit: &Unit) -> Option<CompileMode> {
     let mode = match unit.mode {
         CompileMode::Check { test: false } => CompileMode::Build,
-        // Unit tests of a library or binary. Integration tests and benches
-        // aren't: under `cargo test` they also depend on the package's
-        // binaries, which `check --tests` doesn't build.
+        // Unit tests of a library, binary or example, and integration tests
+        // (see `bin_deps`). Benches aren't built by `cargo test`.
         CompileMode::Check { test: true }
-            if unit.target.is_lib() || unit.target.is_bin() || unit.target.is_example() =>
+            if unit.target.is_lib()
+                || unit.target.is_bin()
+                || unit.target.is_example()
+                || unit.target.is_test() =>
         {
             CompileMode::Test
         }
         _ => return None,
     };
     let target = &unit.target;
-    let plain_crate = if target.is_lib() {
+    let plain_crate = if target.is_test() {
+        true
+    } else if target.is_lib() {
         // An rlib only: dylibs, cdylibs and staticlibs are linked differently
         // and proc macros are compiled for real in every mode anyway.
         target
@@ -156,54 +162,129 @@ fn twin_mode(bcx: &BuildContext<'_, '_>, unit: &Unit) -> Option<CompileMode> {
     ok.then_some(mode)
 }
 
-/// Every unit of `graph` that has a twin, and its twin. A unit only has a twin
-/// if every check unit it depends on has one too, as a build unit can't
-/// depend on a check unit.
-fn twins(bcx: &BuildContext<'_, '_>, interner: &UnitInterner) -> HashMap<Unit, Unit> {
-    fn visit(
-        bcx: &BuildContext<'_, '_>,
-        interner: &UnitInterner,
-        unit: &Unit,
-        memo: &mut HashMap<Unit, Option<Unit>>,
-    ) -> Option<Unit> {
-        if let Some(twin) = memo.get(unit) {
-            return twin.clone();
-        }
-        let mut twin = twin_mode(bcx, unit);
-        for dep in &bcx.unit_graph[unit] {
-            let dep_twin = visit(bcx, interner, &dep.unit, memo);
-            if dep.unit.mode.is_check() && dep_twin.is_none() {
-                twin = None;
-            }
-        }
-        let twin = twin.map(|mode| {
-            interner.intern(
-                &unit.pkg,
-                &unit.target,
-                unit.profile.clone(),
-                unit.kind,
-                mode,
-                unit.features.clone(),
-                unit.rustflags.clone(),
-                unit.rustdocflags.clone(),
-                unit.links_overrides.clone(),
-                unit.is_std,
-                unit.dep_hash,
-                unit.artifact,
-                unit.artifact_target_for_features,
-                unit.skip_non_compile_time_dep,
-            )
+/// The twins of a graph's check units.
+struct Twins {
+    /// Each check unit that has a twin, and its twin.
+    of: HashMap<Unit, Unit>,
+    /// Dependencies a twin has that its check unit doesn't: under `cargo
+    /// test`, an integration test depends on its package's binaries.
+    extra_deps: HashMap<Unit, Vec<UnitDep>>,
+}
+
+/// The binaries `cargo test` makes the integration test `unit` depend on:
+/// those of its package in the graph, as check units. `None` if one of them
+/// has no twin.
+///
+/// `cargo test` uses every binary whose required features are enabled, and
+/// `check --all-targets` checks exactly those; if this graph has fewer (say
+/// `check --tests`), the twin's `-C metadata` won't match anything on disk
+/// and nothing is reused.
+fn bin_deps(
+    bcx: &BuildContext<'_, '_>,
+    interner: &UnitInterner,
+    unit: &Unit,
+    memo: &mut HashMap<Unit, Option<Unit>>,
+    extra: &mut HashMap<Unit, Vec<UnitDep>>,
+) -> Option<Vec<UnitDep>> {
+    let mut bins: Vec<&Unit> = bcx
+        .unit_graph
+        .keys()
+        .filter(|u| {
+            u.pkg == unit.pkg
+                && u.kind == unit.kind
+                && u.mode == (CompileMode::Check { test: false })
+                && u.target.is_bin()
+        })
+        .collect();
+    bins.sort();
+    let mut deps = Vec::new();
+    for bin in bins {
+        let twin = visit(bcx, interner, bin, memo, extra)?;
+        deps.push(UnitDep {
+            unit: twin,
+            unit_for: UnitFor::new_normal(unit.kind),
+            extern_crate_name: bin.target.crate_name().into(),
+            dep_name: None,
+            public: false,
+            noprelude: false,
+            nounused: false,
+            manifest_deps: Unhashed(None),
         });
-        memo.insert(unit.clone(), twin.clone());
-        twin
     }
+    Some(deps)
+}
+
+/// The twin of `unit`, if it has one (see [`twins`]).
+fn visit(
+    bcx: &BuildContext<'_, '_>,
+    interner: &UnitInterner,
+    unit: &Unit,
+    memo: &mut HashMap<Unit, Option<Unit>>,
+    extra: &mut HashMap<Unit, Vec<UnitDep>>,
+) -> Option<Unit> {
+    if let Some(twin) = memo.get(unit) {
+        return twin.clone();
+    }
+    // Breaks cycles through `bin_deps` (there are none in a unit graph, but
+    // a wrong guess must not recurse forever).
+    memo.insert(unit.clone(), None);
+    let mut twin = twin_mode(bcx, unit);
+    for dep in &bcx.unit_graph[unit] {
+        let dep_twin = visit(bcx, interner, &dep.unit, memo, extra);
+        if dep.unit.mode.is_check() && dep_twin.is_none() {
+            twin = None;
+        }
+    }
+    let mut extra_deps = None;
+    if twin.is_some() && unit.target.is_test() {
+        extra_deps = bin_deps(bcx, interner, unit, memo, extra);
+        if extra_deps.is_none() {
+            twin = None;
+        }
+    }
+    let twin = twin.map(|mode| {
+        interner.intern(
+            &unit.pkg,
+            &unit.target,
+            unit.profile.clone(),
+            unit.kind,
+            mode,
+            unit.features.clone(),
+            unit.rustflags.clone(),
+            unit.rustdocflags.clone(),
+            unit.links_overrides.clone(),
+            unit.is_std,
+            unit.dep_hash,
+            unit.artifact,
+            unit.artifact_target_for_features,
+            unit.skip_non_compile_time_dep,
+        )
+    });
+    if let (Some(twin), Some(deps)) = (&twin, extra_deps) {
+        extra.insert(twin.clone(), deps);
+    }
+    memo.insert(unit.clone(), twin.clone());
+    twin
+}
+
+/// Every unit of the graph that has a twin, and its twin. A unit only has a
+/// twin if every check unit it depends on has one too, as a build unit can't
+/// depend on a check unit.
+fn twins(bcx: &BuildContext<'_, '_>, interner: &UnitInterner) -> Twins {
     let mut memo = HashMap::default();
-    for unit in bcx.unit_graph.keys() {
-        visit(bcx, interner, unit, &mut memo);
+    let mut extra_deps = HashMap::default();
+    let mut units: Vec<&Unit> = bcx.unit_graph.keys().collect();
+    units.sort();
+    for unit in units {
+        visit(bcx, interner, unit, &mut memo, &mut extra_deps);
     }
-    memo.into_iter()
-        .filter_map(|(unit, twin)| Some((unit, twin?)))
-        .collect()
+    Twins {
+        of: memo
+            .into_iter()
+            .filter_map(|(unit, twin)| Some((unit, twin?)))
+            .collect(),
+        extra_deps,
+    }
 }
 
 /// `graph` with units replaced according to `map`, keeping only what is
@@ -213,6 +294,7 @@ fn substitute(
     roots: &[Unit],
     extra_roots: &[Unit],
     map: &HashMap<Unit, Unit>,
+    extra_deps: &HashMap<Unit, Vec<UnitDep>>,
 ) -> (Vec<Unit>, UnitGraph) {
     let mapped = |u: &Unit| map.get(u).unwrap_or(u).clone();
     // The twin of a unit has the deps of the unit, mapped.
@@ -225,8 +307,14 @@ fn substitute(
         if out.contains_key(&unit) {
             continue;
         }
-        let source = original_of.get(&unit).unwrap_or(&unit);
-        let deps: Vec<UnitDep> = graph[source]
+        // A twin that is in the graph already (built by this command anyway)
+        // keeps its own dependencies.
+        let source = if graph.contains_key(&unit) {
+            &unit
+        } else {
+            &original_of[&unit]
+        };
+        let mut deps: Vec<UnitDep> = graph[source]
             .iter()
             .map(|dep| {
                 let mut dep = dep.clone();
@@ -234,6 +322,9 @@ fn substitute(
                 dep
             })
             .collect();
+        if source != &unit {
+            deps.extend(extra_deps.get(&unit).into_iter().flatten().cloned());
+        }
         queue.extend(deps.iter().map(|d| d.unit.clone()));
         out.insert(unit, deps);
     }
@@ -268,7 +359,10 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
     if !applies(bcx)? {
         return Ok(None);
     }
-    let twins = twins(bcx, interner);
+    let Twins {
+        of: twins,
+        extra_deps,
+    } = twins(bcx, interner);
     if twins.is_empty() {
         return Ok(None);
     }
@@ -277,12 +371,26 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
     let scrape = bcx.scrape_units.clone();
 
     // The graph as if every twin were fresh: what `cargo build` would build.
-    let (roots, graph) = substitute(&original_graph, &original_roots, &scrape, &twins);
+    let (roots, graph) = substitute(
+        &original_graph,
+        &original_roots,
+        &scrape,
+        &twins,
+        &extra_deps,
+    );
     bcx.roots = roots;
     bcx.unit_graph = graph;
     index_new_units(bcx);
 
-    let fresh = match probe(bcx, &twins) {
+    // Twins this command builds anyway (say, a library that an artifact
+    // dependency needs as a build unit) are always used: that doesn't depend
+    // on what is on disk, so the plan is the same in every run.
+    let in_graph: HashSet<Unit> = twins
+        .values()
+        .filter(|t| original_graph.contains_key(*t))
+        .cloned()
+        .collect();
+    let fresh = match probe(bcx, &twins, &in_graph) {
         Ok(fresh) => fresh,
         Err(e) => {
             debug!("cross-command probe failed: {e:?}");
@@ -291,7 +399,7 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
     };
     let chosen: HashMap<Unit, Unit> = twins
         .into_iter()
-        .filter(|(_, twin)| fresh.contains(twin))
+        .filter(|(_, twin)| fresh.contains(twin) || in_graph.contains(twin))
         .collect();
     if chosen.is_empty() {
         bcx.roots = original_roots;
@@ -299,10 +407,22 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
         return Ok(None);
     }
     debug!("cross-command: reusing {} units", chosen.len());
-    let (roots, graph) = substitute(&original_graph, &original_roots, &scrape, &chosen);
+    let (roots, graph) = substitute(
+        &original_graph,
+        &original_roots,
+        &scrape,
+        &chosen,
+        &extra_deps,
+    );
     bcx.roots = roots;
     bcx.unit_graph = graph;
-    let substitutes = chosen.into_iter().map(|(u, t)| (t, u)).collect();
+    // Only the reused twins stand in for check units; those in the graph
+    // already are ordinary units of this command.
+    let substitutes = chosen
+        .into_iter()
+        .filter(|(_, t)| !in_graph.contains(t))
+        .map(|(u, t)| (t, u))
+        .collect();
     Ok(Some(Plan {
         substitutes,
         original_roots,
@@ -314,8 +434,12 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
 ///
 /// Nothing is locked here, so another process may be writing what this reads;
 /// the real run checks again under its locks ([`verify`]).
-fn probe(bcx: &BuildContext<'_, '_>, twins: &HashMap<Unit, Unit>) -> CargoResult<HashSet<Unit>> {
-    let twin_set: HashSet<&Unit> = twins.values().collect();
+fn probe(
+    bcx: &BuildContext<'_, '_>,
+    twins: &HashMap<Unit, Unit>,
+    in_graph: &HashSet<Unit>,
+) -> CargoResult<HashSet<Unit>> {
+    let twin_set: HashSet<&Unit> = twins.values().filter(|t| !in_graph.contains(*t)).collect();
     let mut runner = BuildRunner::new(bcx)?;
     runner.fork_probe = true;
     runner.lto = lto::generate(bcx)?;
