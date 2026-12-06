@@ -44,7 +44,7 @@ compiling everything else.
 | step | calls | time | what it compiles |
 |---|---|---|---|
 | build | 339 | 122 s | — |
-| → check | 300 | 60 s | every unit as a check unit (258 checks, 30 new host units for... none; the 30 "Compiling" are check units of crates whose build script output was replayed) |
+| → check | 300 | 60 s | every library and binary as a check unit (258), **and 29 host units again** ("Compiling": proc macros like `async-trait`, `color-print-proc-macro`, build scripts and their dependencies): see "host units" below |
 | → build | 0 | 0.6 s | — |
 | → test --no-run | 25 | 53 s | **feature unification**: dev-dependencies turn on features of `gix`, `gix-protocol`, `gix-transport`, `gix-revision`, `annotate-snippets`, `cargo-util-config`, `cargo-util-terminal`, …; those crates and everything above them (the whole `cargo` lib) are compiled a second time with the other feature set. `build` afterwards is fresh: both sets coexist |
 | → build | 0 | 0.7 s | — |
@@ -72,6 +72,17 @@ compiling everything else.
   differ in `debug_assertions` and `overflow_checks` (`build-override`
   inherits them from the profile), and build scripts see a different
   `PROFILE`, `OPT_LEVEL` and `DEBUG`. The profile name is also hashed.
+- **Host-unit debuginfo depends on the mode.** `rebuild_unit_graph_shared`
+  weakens a build dependency's (deferred) debuginfo to none, and then strips
+  it, unless the same unit is also a runtime unit, so that the two can be
+  shared. It looks for a runtime unit *of the same mode* (`Build`). Under
+  `cargo build` many host dependencies of cargo (`proc-macro2`, `memchr`, …)
+  are also runtime build units and keep `debuginfo=2`, so the proc macros
+  depending on them keep `strip=none`; under `cargo check` the runtime
+  counterparts are check units, nothing matches, everything is weakened and
+  stripped. Result: 29 host units on cargo (0 on ripgrep, whose host deps
+  aren't runtime deps) are different units under build and check, and each
+  command recompiles them after the other.
 - **RUSTFLAGS** go into `unit_id` (and the fingerprint), not `-C metadata`;
   identical across these commands unless the user changes them.
 - Between dev `build`, `check`, `test` and `clippy`, build scripts and proc
@@ -125,6 +136,56 @@ Status: adopted
   - A check-only workflow pays for the probe: one more `BuildRunner`
     (metadata hashes) and a `stat` per twin fingerprint file; the fingerprints
     are only computed if some twin was built.
+
+## Always reuse when a twin is fresh (2026-12-06, branch `dev/cross-command`, superseded)
+
+Status: superseded by "reuse only when cheaper" below
+
+- **Idea:** the first version replaced every check unit whose twin was
+  fresh, unconditionally.
+- **Result (ripgrep, `fork/bench` `concurrent`, fork vs fork-stock, 2 runs):**
+  cold step 37.9 → 20.8 s (that's `locking`), but "same, after leaf edit"
+  2.2 → 3.3 s wall, **4.9 → 12.0 s CPU**; `cross-command` "edit leaf, check"
+  0.32 → 1.23 s.
+- **Why:** check units that depend on reused build units are *other units*
+  (their `-C metadata` hashes their dependencies') than the ones depending on
+  check units. In `concurrent`, `check` and `clippy` first ran while the
+  build was still going, so they built the plain check family; after the
+  edit, the build units were fresh, the plan switched families, and all nine
+  clippy members (and `rg`'s check unit) were compiled from scratch instead
+  of incrementally. A one-time cost per family switch, but a switch happens
+  every time a check-before-build workflow (rust-analyzer!) meets a build.
+
+## Reuse only when cheaper (2026-12-06, branch `dev/cross-command`, adopted)
+
+Status: adopted
+
+- **Idea:** after deciding the twins, compare the two plans by the check and
+  doc units each would compile: first those never built (no fingerprint:
+  no incremental state either), then all dirty ones. Reuse only if strictly
+  cheaper; ties keep the original graph. Skipped (reuse) when the reusing plan
+  compiles nothing.
+- **Cost:** up to two more fingerprint passes (no rustc) when the reusing
+  plan isn't free.
+- **Heuristic limits:** counts units, not their size; a unit that has a
+  fingerprint but is dirty may still be cheap or expensive to recompile.
+
+## Host units: a runtime check unit counts as a runtime unit (2026-12-06, branch `dev/cross-command`, adopted)
+
+Status: adopted (part of `cross-command-reuse`)
+
+- **Idea:** in `traverse_and_share`, also look for a runtime unit of mode
+  `Check { test: false }` when deciding whether a host unit is shared with
+  runtime. A check graph then gives host units exactly the profile a build
+  graph gives them (checked: the sets of build-mode and build-script units of
+  `cargo check` and `cargo build` on cargo are equal, 29 differing before).
+- **Cost:** in a check-only workflow, host dependencies that are also runtime
+  dependencies get `debuginfo=2` instead of none (codegen of debuginfo for
+  e.g. `proc-macro2`, `memchr`); this is what `cargo build` does for them
+  anyway. Behaviour unchanged (debuginfo only, and build scripts/proc macros
+  become *more* debuggable).
+- **Where:** `ops/cargo_compile::{rebuild_unit_graph_shared,
+  traverse_and_share}` (one flag threaded through).
 
 ## Build uses check units (rejected)
 
