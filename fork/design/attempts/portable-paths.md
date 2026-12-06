@@ -423,8 +423,14 @@ different lengths, two runs:
 - **`check` all worktrees after an edit:** unchanged within noise. The edit
   invalidates the same units everywhere.
 
-**Stock mode** (`-s identity`, upstream at the merge base against the fork
-with `CARGO_FORK_MODE=stock`): see the pull request.
+**Stock mode** (`-s identity`: ripgrep, non-incremental `build
+--all-targets`). Upstream Cargo built from the merge base (17f7fa48a) and the
+fork with `CARGO_FORK_MODE=stock` (merged with `main` after PR #8) gave all
+101 artifacts byte-identical, with 0 not reproducible between two upstream
+runs. The fork's default tier differs in 62 of them, as intended:
+- remapped units (build scripts, proc macros) carry the metadata marker;
+- their dependents' hashes change with them;
+- the dev binary links them.
 
 ## Platforms
 
