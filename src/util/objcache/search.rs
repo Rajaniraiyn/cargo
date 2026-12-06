@@ -52,10 +52,14 @@ pub struct SearchPath {
     dirs: Vec<(PathBuf, bool)>,
     /// The compiler's own framework directories (macOS).
     frameworks: Vec<PathBuf>,
-    /// Forced includes (`-include`, `-imacros`, `/FI`), as written.
-    forced: Vec<String>,
+    /// Forced includes (`-include`, `-imacros`, `/FI`, gcc's implicit
+    /// `<stdc-predef.h>`): `(quote, spelling)`. Quoted ones are looked up in
+    /// the working directory first.
+    forced: Vec<(bool, String)>,
     /// Command-line macro definitions, for includes of a macro.
     defines: Vec<(String, String)>,
+    /// The macros the compiler defines itself, if known.
+    predefined: Option<HashSet<String>>,
     msvc: bool,
 }
 
@@ -169,16 +173,20 @@ fn gnu(
         }
         match a {
             "-o" | "-MF" | "-MT" | "-MQ" => i += 1,
-            "-include" | "-imacros" => {
-                forced.extend(args.get(i + 1).cloned());
+            "-include" | "-imacros" | "--include" | "--imacros" => {
+                forced.extend(args.get(i + 1).map(|f| (true, f.clone())));
                 i += 1;
             }
             "-x" => {
                 lang = args.get(i + 1).cloned();
                 i += 1;
             }
-            _ if a.starts_with("-include") => forced.push(a["-include".len()..].to_string()),
-            _ if a.starts_with("-imacros") => forced.push(a["-imacros".len()..].to_string()),
+            _ if a.starts_with("--include=") || a.starts_with("--imacros=") => {
+                forced.push((true, a["--include=".len()..].to_string()));
+            }
+            _ if a.starts_with("-include") || a.starts_with("-imacros") => {
+                forced.push((true, a["-include".len()..].to_string()));
+            }
             _ if a.starts_with("-x") => lang = Some(a[2..].to_string()),
             _ if a.starts_with("-o") || a.starts_with("-MF") => {}
             "-D" => {
@@ -202,6 +210,14 @@ fn gnu(
             }
         }
         i += 1;
+    }
+    // gcc reads `<stdc-predef.h>` first unless told not to; if this
+    // compiler doesn't, the search only adds probes.
+    if !args
+        .iter()
+        .any(|a| a == "-nostdinc" || a == "-ffreestanding")
+    {
+        forced.insert(0, (false, "stdc-predef.h".to_string()));
     }
     let lang = match lang.as_deref() {
         Some("cpp-output") => "c".to_string(),
@@ -229,6 +245,7 @@ fn gnu(
         frameworks: implicit.frameworks.iter().map(|d| cwd.join(d)).collect(),
         forced,
         defines,
+        predefined: Some(implicit.predefined.iter().cloned().collect()),
         msvc: false,
     })
 }
@@ -253,6 +270,8 @@ fn source_lang(source: &str) -> &'static str {
     }
 }
 
+// Runs in the compiler shim, which has no `GlobalContext`.
+#[allow(clippy::disallowed_methods)]
 fn msvc(inv: &Invocation, cwd: &Path) -> Result<SearchPath, &'static str> {
     let mut sp = SearchPath {
         msvc: true,
@@ -287,10 +306,10 @@ fn msvc(inv: &Invocation, cwd: &Path) -> Result<SearchPath, &'static str> {
         } else if opt == "X" {
             no_env = true;
         } else if opt == "FI" {
-            sp.forced.extend(args.get(i + 1).cloned());
+            sp.forced.extend(args.get(i + 1).map(|f| (true, f.clone())));
             i += 1;
         } else if let Some(file) = opt.strip_prefix("FI") {
-            sp.forced.push(file.to_string());
+            sp.forced.push((true, file.to_string()));
         } else if args::MSVC_SEPARATE.contains(&opt) {
             i += 1;
         }
@@ -324,23 +343,84 @@ pub struct Directive {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Scanned {
     pub directives: Vec<Directive>,
-    /// Includes of a macro: `(#include_next, macro name)`.
-    pub macros: Vec<(bool, String)>,
+    /// Includes of a macro.
+    pub macros: Vec<MacroUse>,
     /// `#define NAME value` (object-like macros only).
     pub defines: Vec<(String, String)>,
 }
 
+/// An `#include` (or `__has_include`) of a macro.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MacroUse {
+    pub next: bool,
+    pub name: String,
+    /// `NAME(args)`: its value can't be worked out.
+    pub function_like: bool,
+    /// The `X` of every enclosing `#ifdef X` / `#if defined(X)` it is in the
+    /// first branch of: if one is defined nowhere, the include is inactive.
+    pub guards: Vec<String>,
+    /// The line, for messages.
+    pub context: String,
+}
+
 /// Scans a file's text for include directives, `__has_include` tests and
-/// macro definitions. Errors on an include of a function-like macro.
+/// macro definitions.
 pub fn scan(text: &[u8]) -> Result<Scanned, String> {
     let text = &strip_comments(text);
     let mut out = Scanned::default();
+    // Per open conditional: the macro it tests, if it's `#ifdef X` or
+    // `#if defined(X)` and we're in its first branch.
+    let mut guards: Vec<Option<String>> = Vec::new();
     for line in text.split(|&b| b == b'\n') {
         let line = trim_start(line);
         let Some(rest) = line.strip_prefix(b"#") else {
             continue;
         };
         let rest = trim_start(rest);
+        let word = identifier(rest);
+        let after = trim_start(&rest[word.len()..]);
+        match word {
+            b"ifdef" => guards.push(Some(
+                String::from_utf8_lossy(identifier(after)).into_owned(),
+            )),
+            b"if" => {
+                let defined = after.strip_prefix(b"defined").map(trim_start);
+                let name = defined.and_then(|d| {
+                    let (inner, close) = match d.strip_prefix(b"(") {
+                        Some(i) => (trim_start(i), true),
+                        None => (d, false),
+                    };
+                    let name = identifier(inner);
+                    let tail = trim_start(&inner[name.len()..]);
+                    let tail = if close {
+                        tail.strip_prefix(b")")?
+                    } else {
+                        tail
+                    };
+                    (!name.is_empty() && trim_start(tail).iter().all(|c| c.is_ascii_whitespace()))
+                        .then(|| String::from_utf8_lossy(name).into_owned())
+                });
+                guards.push(name);
+            }
+            b"ifndef" => guards.push(None),
+            b"elif" | b"else" | b"elifdef" | b"elifndef" => {
+                if let Some(top) = guards.last_mut() {
+                    *top = None;
+                }
+            }
+            b"endif" => {
+                guards.pop();
+            }
+            _ => {}
+        }
+        let active_guards = || {
+            guards
+                .iter()
+                .flatten()
+                .filter(|g| !g.is_empty())
+                .cloned()
+                .collect()
+        };
         if let Some(def) = rest.strip_prefix(b"define") {
             if def.first().is_some_and(|c| *c == b' ' || *c == b'\t') {
                 let def = trim_start(def);
@@ -376,7 +456,9 @@ pub fn scan(text: &[u8]) -> Result<Scanned, String> {
         let rest = trim_start(rest);
         match named(rest, next) {
             Some(d) => out.directives.push(d?),
-            None => out.macros.extend(macro_use(rest, next, line)?),
+            None => out
+                .macros
+                .extend(macro_use(rest, next, line, active_guards())),
         }
     }
     let mut at = 0;
@@ -404,7 +486,7 @@ pub fn scan(text: &[u8]) -> Result<Scanned, String> {
         let arg = trim_start(arg);
         match named(arg, next) {
             Some(d) => out.directives.push(d?),
-            None => out.macros.extend(macro_use(arg, next, rest)?),
+            None => out.macros.extend(macro_use(arg, next, rest, Vec::new())),
         }
     }
     Ok(out)
@@ -412,18 +494,18 @@ pub fn scan(text: &[u8]) -> Result<Scanned, String> {
 
 /// The macro an include names, if `s` starts with one (anything else isn't
 /// a valid include, which the compiler rejects if it's active).
-fn macro_use(s: &[u8], next: bool, context: &[u8]) -> Result<Option<(bool, String)>, String> {
+fn macro_use(s: &[u8], next: bool, context: &[u8], guards: Vec<String>) -> Option<MacroUse> {
     let name = identifier(s);
     if name.is_empty() {
-        return Ok(None);
+        return None;
     }
-    if trim_start(&s[name.len()..]).starts_with(b"(") {
-        return Err(format!(
-            "include of a function-like macro: {}",
-            show(context)
-        ));
-    }
-    Ok(Some((next, String::from_utf8_lossy(name).into_owned())))
+    Some(MacroUse {
+        next,
+        name: String::from_utf8_lossy(name).into_owned(),
+        function_like: trim_start(&s[name.len()..]).starts_with(b"("),
+        guards,
+        context: show(context),
+    })
 }
 
 fn identifier(s: &[u8]) -> &[u8] {
@@ -601,16 +683,16 @@ pub fn negatives(
 
     // What to look for, and from where: (includer directory, directive).
     let mut todo: Vec<(PathBuf, Directive)> = Vec::new();
-    for f in &sp.forced {
+    for (quote, f) in &sp.forced {
         let d = Directive {
-            quote: true,
+            quote: *quote,
             next: false,
             spelling: f.clone(),
         };
         todo.push((cwd.to_path_buf(), d));
     }
     let mut seen_files = HashSet::default();
-    let mut macros: Vec<(PathBuf, bool, String)> = Vec::new();
+    let mut macros: Vec<(PathBuf, MacroUse)> = Vec::new();
     let mut defines: HashMap<String, Vec<String>> = HashMap::default();
     for (name, value) in &sp.defines {
         defines.entry(name.clone()).or_default().push(value.clone());
@@ -624,8 +706,8 @@ pub fn negatives(
         for d in scanned.directives {
             todo.push((dir.clone(), d));
         }
-        for (next, name) in scanned.macros {
-            macros.push((dir.clone(), next, name));
+        for m in scanned.macros {
+            macros.push((dir.clone(), m));
         }
         for (name, value) in scanned.defines {
             defines.entry(name).or_default().push(value);
@@ -634,7 +716,19 @@ pub fn negatives(
     // An include of a macro can name any file the macro is defined as
     // anywhere in the compile. A macro defined nowhere can't have been used
     // (the compiler rejects the include), so it adds nothing.
-    for (dir, next, name) in macros {
+    for (dir, m) in macros {
+        // Inside `#ifdef X` with `X` defined nowhere (not even by the
+        // compiler): inactive.
+        let defined = |g: &String| {
+            defines.contains_key(g) || sp.predefined.as_ref().map_or(true, |p| p.contains(g))
+        };
+        if !m.guards.iter().all(defined) {
+            continue;
+        }
+        if m.function_like {
+            return Err(format!("include of a function-like macro: {}", m.context));
+        }
+        let (next, name) = (m.next, m.name);
         let mut pending = vec![(name.clone(), 0)];
         while let Some((m, depth)) = pending.pop() {
             for value in defines.get(&m).into_iter().flatten() {
@@ -763,13 +857,17 @@ fn shortest(missing: Vec<(PathBuf, PathBuf)>) -> Vec<PathBuf> {
             out.insert(full);
             continue;
         }
+        // A missing search directory isn't collapsed: build scripts create
+        // directories, and an unrelated file in a new one is no shadow.
+        if !present(&dir) {
+            out.insert(full);
+            continue;
+        }
         let mut p = dir;
-        if present(&p) {
-            for c in rel.components() {
-                p.push(c);
-                if !present(&p) {
-                    break;
-                }
+        for c in rel.components() {
+            p.push(c);
+            if !present(&p) {
+                break;
             }
         }
         groups.entry(p).or_default().insert(full);
@@ -846,9 +944,14 @@ mod tests {
         );
         // Macros: recorded with the definitions; function-like ones refused.
         let s = scan(b"#define CFG \"cfg.h\"\n#define F(x) <x>\n#include CFG\n").unwrap();
-        assert_eq!(s.macros, [(false, "CFG".to_string())]);
+        assert_eq!(s.macros.len(), 1);
+        assert_eq!(s.macros[0].name, "CFG");
         assert_eq!(s.defines, [("CFG".to_string(), "\"cfg.h\"".to_string())]);
-        assert!(scan(b"#include F(cfg)\n").is_err());
+        let s = scan(b"#ifdef CUSTOM\n#include F(CUSTOM)\n#endif\n#if defined(A)\n#else\n#include G\n#endif\n")
+            .unwrap();
+        assert!(s.macros[0].function_like);
+        assert_eq!(s.macros[0].guards, ["CUSTOM"]);
+        assert!(s.macros[1].guards.is_empty());
         // Comments and literals.
         let text = b"/* #include FOO\n * #include \"no.h\" */ #include \"yes.h\"\n\
                      // #include <no2.h>\n#include's protect themselves\nchar *s = \"/*\";\n\
@@ -873,7 +976,7 @@ mod tests {
         let files = [
             (
                 "src/x.c",
-                "#include \"sub/h.h\"\n#include <stdio.h>\n#if __has_include(<opt.h>)\n#endif\n#define CFG <cfg.h>\n#if 0\n#include CFG\n#include NOWHERE\n#endif\n",
+                "#include \"sub/h.h\"\n#include <stdio.h>\n#if __has_include(<opt.h>)\n#endif\n#define CFG <cfg.h>\n#if 0\n#include CFG\n#include NOWHERE\n#endif\n#ifdef CUSTOM\n#include F(CUSTOM)\n#endif\n",
             ),
             ("inc/sub/h.h", "#include \"near.h\"\n"),
             ("inc/sub/near.h", ""),
@@ -891,6 +994,7 @@ mod tests {
                 (root.join("inc"), false),
                 (root.join("sys"), true),
             ],
+            predefined: Some(HashSet::default()),
             ..SearchPath::default()
         };
         let deps: Vec<String> = files[1..].iter().map(|(f, _)| f.to_string()).collect();

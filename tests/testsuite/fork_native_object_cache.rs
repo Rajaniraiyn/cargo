@@ -217,7 +217,7 @@ impl FakeCc {
         // Leave out the cache's one-time probes of the compiler (`-v`, and
         // `-E -v` for its include directories).
         let mut cc = take("cc.log");
-        cc.retain(|l| l != "other -v" && !l.ends_with("-E -v -"));
+        cc.retain(|l| l != "other -v" && !l.ends_with("-E -dM -v -"));
         (cc, take("objcache.log"))
     }
 

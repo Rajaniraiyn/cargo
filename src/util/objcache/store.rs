@@ -84,6 +84,8 @@ pub struct ImplicitDirs {
     pub dirs: Vec<String>,
     /// macOS framework directories (`<dir>/<Name>.framework/Headers/...`).
     pub frameworks: Vec<String>,
+    /// The macros the compiler defines itself (`-dM`).
+    pub predefined: Vec<String>,
 }
 
 /// The `#include <...>` list of `-E -v` output (with no `-I`, `-isystem` or
@@ -246,7 +248,7 @@ impl Cache {
             h.update(&(b.len() as u64).to_le_bytes());
             h.update(b);
         };
-        field(b"implicit-dirs-v1");
+        field(b"implicit-dirs-v2");
         field(compiler_id.as_bytes());
         field(lang.as_bytes());
         for a in args {
@@ -271,16 +273,16 @@ impl Cache {
         }
         let out = Command::new(real)
             .args(args)
-            .args(["-x", lang, "-E", "-v", "-"])
+            .args(["-x", lang, "-E", "-dM", "-v", "-"])
             .current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_remove(super::ENV_DIR)
             .output()
             .map_err(|e| format!("could not run the compiler: {e}"))?;
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let dirs = out
+        let mut dirs = out
             .status
             .success()
             .then(|| parse_search_list(&stderr))
@@ -289,6 +291,12 @@ impl Cache {
                 let last = stderr.lines().last().unwrap_or("");
                 format!("could not list the compiler's include directories ({args:?}): {last}")
             })?;
+        dirs.predefined = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("#define "))
+            .filter_map(|l| l.split([' ', '(']).next())
+            .map(|n| n.to_string())
+            .collect();
         let _ = serde_json::to_vec(&dirs).map(|j| write_atomic(&path, &j));
         Ok(dirs)
     }
@@ -472,6 +480,7 @@ mod tests {
             ImplicitDirs {
                 dirs: vec!["/usr/lib/gcc/x/16/include".into(), "/usr/include".into()],
                 frameworks: vec![],
+                predefined: vec![],
             }
         );
         let clang = "#include <...> search starts here:\n /sdk/usr/include\n\
