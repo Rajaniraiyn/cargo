@@ -440,3 +440,83 @@ fn dev_workspace_units_are_seeded_between_worktrees_with_opt_in() {
         "42 lib1/src/lib.rs\n"
     );
 }
+
+#[cargo_test]
+fn proc_macro_including_generated_code_needs_the_build_dir_in_the_workspace() {
+    // Tests a deviation; the testsuite's stock mode turns it off.
+    if fork_stock_mode() {
+        return;
+    }
+    // A proc macro's metadata is compressed, so the path of the file it
+    // includes from `OUT_DIR` can't be found by searching its bytes.
+    Package::new("genmac", "1.0.0")
+        .proc_macro(true)
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/n.rs"), "40").unwrap();
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                extern crate proc_macro;
+                use proc_macro::TokenStream;
+                const N: u32 = include!(concat!(env!("OUT_DIR"), "/n.rs"));
+                #[proc_macro]
+                pub fn forty(_: TokenStream) -> TokenStream { N.to_string().parse().unwrap() }
+            "#,
+        )
+        .publish();
+    let mk = |at: &str| {
+        project()
+            .at(at)
+            .file(
+                "Cargo.toml",
+                r#"
+                    [package]
+                    name = "app"
+                    version = "0.1.0"
+                    edition = "2021"
+
+                    [dependencies]
+                    genmac = "1.0"
+                "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", genmac::forty!()); }"#,
+            )
+            .build()
+    };
+    let (a, b) = (mk("a"), mk("a-much-longer-path/b"));
+    // Build dirs outside the workspaces: `OUT_DIR` isn't remapped.
+    let build_dir = |p: &Project| {
+        let name = p.root().file_name().unwrap().to_str().unwrap().to_owned();
+        p.root().parent().unwrap().join(format!("{name}-build"))
+    };
+    a.cargo("build --release")
+        .env(RECORDS, "1")
+        .env("CARGO_BUILD_BUILD_DIR", build_dir(&a))
+        .run();
+    b.cargo("build --release -v")
+        .env(RECORDS, "1")
+        .env("CARGO_BUILD_BUILD_DIR", build_dir(&b))
+        .with_stderr_contains("[..]1 not seeded: includes generated code by its absolute path")
+        .with_stderr_contains("[COMPILING] genmac v1.0.0")
+        .run();
+    // With the build dir inside the workspace (the default), it is remapped
+    // and reused.
+    a.cargo("build --release").env(RECORDS, "1").run();
+    let mut build = b.cargo("build --release -v");
+    build.env(RECORDS, "1");
+    if IDENTICAL {
+        build
+            .with_stderr_contains("[FRESH] genmac v1.0.0")
+            .with_stderr_does_not_contain("[COMPILING] genmac[..]");
+    }
+    build.run();
+}
