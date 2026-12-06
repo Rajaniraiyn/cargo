@@ -151,3 +151,61 @@ Status: abandoned for v1 (open decision)
 - **Conditions where it might work:** as an opt-in for people who iterate on
   numeric constants/flags in a core crate; behind a probe that the rustc
   version's metadata version is 11.
+
+## Bench: `edit-patterns` (2026-12-06)
+
+`python3 -I fork/bench/bench.py run -p <project> -s edit-patterns --jobs 4`.
+Each pattern edits the project's `core` file (ripgrep:
+`crates/matcher/src/lib.rs`, used by 5 of the 6 workspace packages above it;
+cargo: `crates/cargo-util/src/lib.rs`) from a checked and built base, then
+runs `check`, then `build`. Items the edits touch are appended to the end of
+the file during setup (so "private body" edits move no other span: the most
+favourable case). `compiled` = packages Cargo printed `Compiling`/`Checking`
+for. Linux, btrfs, 16 CPUs, `--jobs 4`, rustc 1.100.1, dev profile.
+
+**ripgrep**, `fork` vs `fork` in stock mode, median of 3:
+
+| edit | step | fork wall / CPU / written / compiled | stock wall / CPU / written / compiled |
+|---|---|---|---|
+| comment at EOF | check | 0.17 s / 0.15 s / 2 MB / **1** | 0.61 s / 0.67 s / 19 MB / 6 |
+| comment at EOF | build | 0.79 s / 1.53 s / 79 MB / **2** | 1.05 s / 2.06 s / 101 MB / 6 |
+| comment at top | check / build | 0.98 / 1.68 s, 6 / 6 | 0.95 / 1.64 s, 6 / 6 |
+| private body, same length | check / build | 0.79 / 1.28 s, 6 / 6 | 0.74 / 1.16 s, 6 / 6 |
+| private body, longer | check / build | 0.79 / 1.28 s, 6 / 6 | 0.73 / 1.14 s, 6 / 6 |
+| private item added | check / build | 0.78 / 1.28 s, 6 / 6 | 0.75 / 1.23 s, 6 / 6 |
+| generic body | check / build | 0.73 / 1.23 s, 6 / 6 | 0.74 / 1.20 s, 6 / 6 |
+| pub signature | check / build | 0.74 / 1.22 s, 6 / 6 | 0.75 / 1.26 s, 6 / 6 |
+
+The EOF comment is cut off because rustc's incremental metadata reuse
+returns a byte-identical `.rmeta`; `build` still compiles `grep-matcher`
+and relinks `rg`. Every other edit changes the rmeta (SVH, file hash, span
+offsets) and is compiled as in stock. (The stock-mode column also has every
+other deviation off; the overhead of `early-cutoff` alone is measured on
+cargo below.)
+
+**cargo** (`cargo-util` edited, 4 workspace packages compiled above it
+counting itself), `fork` vs `fork` with `CARGO_FORK_DISABLE=early-cutoff`
+(every other deviation on), 1 repeat (each repeat takes ~15 min):
+
+| edit | step | fork wall / CPU / written / compiled | no early-cutoff wall / CPU / written / compiled |
+|---|---|---|---|
+| comment at EOF | check | 24.9 s / 22.9 s / 121 MB / 4 | 26.3 s / 23.0 s / 121 MB / 4 |
+| comment at EOF | build | **7.9 s / 8.7 s / 452 MB / 2** | 56.1 s / 30.7 s / 1.25 GB / 4 |
+| comment at top | check / build | 10.0 / 15.9 s, 4 / 4 | 14.0 / 53.4 s, 4 / 4 |
+| private body, same length | check / build | 7.2 / 13.6 s, 4 / 4 | 7.5 / 25.1 s, 4 / 4 |
+| private body, longer | check / build | 6.8 / 13.6 s, 4 / 4 | 16.7 / 43.6 s, 4 / 4 |
+| private item added | check / build | 7.1 / 14.4 s, 4 / 4 | 6.7 / 17.0 s, 4 / 4 |
+| generic body | check / build | 8.3 / 11.5 s, 4 / 4 | 9.3 / 21.3 s, 4 / 4 |
+| pub signature | check / build | 6.1 / 13.3 s, 4 / 4 | 6.1 / 17.0 s, 4 / 4 |
+
+- The EOF comment's `check` was *not* cut off here: it is the first
+  incremental session after setup, and rustc didn't reuse its metadata
+  work product (seen in the research too). The `build` that followed got a
+  byte-identical `.rmeta` and cut off its two library
+  dependents: 2 compiled instead of 4, CPU 8.7 s vs 30.7 s.
+- Rows where both variants compile the same units differ only by noise: the
+  run had one repeat, and the no-early-cutoff variant's wall time is far
+  above its CPU time (I/O stalls on a busy desktop), so its large wall
+  numbers aren't attributable to this deviation. Recording costs one BLAKE3
+  pass over the unit's `--extern` files per compiled candidate (memoized per
+  build by file stat), which is not visible above the noise.
