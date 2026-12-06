@@ -292,20 +292,70 @@ def path_independence(a: Path, b: Path) -> dict:
             out[rel.as_posix()] = p.read_bytes()
         return out
 
+    def scrub(data: bytes, unit: Path) -> bytes:
+        for spelling in {str(unit / "out"), (unit / "out").as_posix()}:
+            data = data.replace(spelling.encode(), b"OUT_DIR")
+        return data
+
+    def kind(unit: Path) -> str:
+        """`run` (build script run), `build-script` (its compilation) or `lib` (anything else)."""
+        names = [f.name for f in (unit / "fingerprint").glob("*.json")]
+        if any(n.startswith("run-build-script") for n in names):
+            return "run"
+        if any(n.startswith("build-script-") for n in names):
+            return "build-script"
+        return "lib"
+
+    def ident(unit: Path) -> tuple[str, str]:
+        return unit.parent.name.replace("-", "_"), kind(unit)
+
+    def deps_of(unit: Path) -> set[tuple[str, str]]:
+        """The units this one was built against, from its fingerprint: (package, kind)."""
+        own_pkg, own_kind = ident(unit)
+        out = set()
+        for f in (unit / "fingerprint").glob("*.json"):
+            try:
+                deps = json.loads(f.read_text()).get("deps", [])
+            except (OSError, ValueError):
+                continue
+            for d in deps:
+                if d[1] == "build_script_build":
+                    # A run depends on the script's compilation; a library on the run.
+                    out.add((own_pkg, "build-script" if own_kind == "run" else "run"))
+                else:
+                    out.add((d[1], "lib"))
+        return out
+
     ua, ub = units(ta), units(tb)
-    res = {"portable_identical": [], "portable_differ": [], "not_portable": [],
+    res = {"portable_identical": [], "portable_differ": [], "not_portable": [], "not_portable_via_dep": [],
            "only_a": sorted(ua.keys() - ub.keys()), "only_b": sorted(ub.keys() - ua.keys())}
+    names_checkout = set()
     for key in sorted(ua.keys() & ub.keys()):
         fa, fb = files(ua[key]), files(ub[key])
-        def scrub(data: bytes, unit: Path) -> bytes:
-            for spelling in {str(unit / "out"), (unit / "out").as_posix()}:
-                data = data.replace(spelling.encode(), b"OUT_DIR")
-            return data
-
         names = any(n in scrub(data, ua[key]) for data in fa.values() for n in needles)
         if names:
             res["not_portable"].append(key)
+            names_checkout.add(key)
+    # A unit built against a path-dependent one is path-dependent too, even if
+    # it names no path (its crate hash includes the dependency's). Seeding
+    # only copies a unit whose dependencies are all copied. Matched by package
+    # and kind, not by hash, so this can only over-approximate.
+    tainted = set(names_checkout)
+    changed = True
+    while changed:
+        changed = False
+        bad = {ident(ua[k]) for k in tainted}
+        for key in sorted(ua.keys() & ub.keys()):
+            if key not in tainted and deps_of(ua[key]) & bad:
+                tainted.add(key)
+                changed = True
+    for key in sorted(ua.keys() & ub.keys()):
+        if key in names_checkout:
             continue
+        if key in tainted:
+            res["not_portable_via_dep"].append(key)
+            continue
+        fa, fb = files(ua[key]), files(ub[key])
         # A build script's stdout names its own OUT_DIR (Cargo relocates it).
         same = fa.keys() == fb.keys() and all(
             scrub(fa[k], ua[key]) == scrub(fb[k], ub[key]) for k in fa)
@@ -553,6 +603,7 @@ class Bench:
               f"{summary['portable_identical']} portable units identical, "
               f"{summary['portable_differ']} portable but different, "
               f"{summary['not_portable']} name their checkout, "
+              f"{summary['not_portable_via_dep']} depend on one that does, "
               f"{summary['only_a']} only at a (path-dependent hash)", file=sys.stderr)
         for k in res["portable_differ"][:20]:
             print(f"    portable but different: {k}", file=sys.stderr)
