@@ -47,6 +47,8 @@ pub enum Skip {
     MentionsCheckout,
     /// rustc read a file outside `CARGO_HOME` (and the workspace).
     ReadsOutside,
+    /// It includes generated code by a path that isn't remapped.
+    IncludesGenerated,
 }
 
 impl Skip {
@@ -60,6 +62,7 @@ impl Skip {
             Skip::Link => "contains a symbolic link",
             Skip::MentionsCheckout => "contains a path of the other checkout",
             Skip::ReadsOutside => "reads files outside CARGO_HOME and the workspace",
+            Skip::IncludesGenerated => "includes generated code by its absolute path",
         }
     }
 }
@@ -163,6 +166,7 @@ pub fn inspect(
     unit: &Unit,
     needles: &Needles,
     roots: &Roots<'_>,
+    generated_remapped: bool,
 ) -> io::Result<Result<Inspected, Skip>> {
     let is_run = unit.mode.is_run_custom_build();
     let mut dirs = Vec::new();
@@ -214,6 +218,13 @@ pub fn inspect(
                 let text = fs::read_to_string(&path)?;
                 if !sources_pinned(&text, roots) {
                     return Ok(Err(Skip::ReadsOutside));
+                }
+                // Code included from `OUT_DIR` is named by its absolute path
+                // unless the unit was remapped with the build dir inside the
+                // workspace. The search for the path above can't see it in a
+                // proc macro's or dylib's compressed metadata.
+                if !generated_remapped && reads_generated(&text, roots) {
+                    return Ok(Err(Skip::IncludesGenerated));
                 }
                 Treatment::DepInfo
             } else {
@@ -321,6 +332,17 @@ fn sources_pinned(text: &str, roots: &Roots<'_>) -> bool {
         })
 }
 
+/// Whether a rustc `.d` file lists a source generated in the other build dir.
+fn reads_generated(text: &str, roots: &Roots<'_>) -> bool {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_suffix(':'))
+        .any(|source| {
+            let source = normalize(Path::new(&source.replace("\\ ", " ")));
+            roots.generated.iter().any(|root| source.starts_with(root))
+        })
+}
+
 /// Resolves `..` lexically (`include!("../x")` leaves it in the path).
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -374,6 +396,11 @@ mod tests {
             rel_base: None,
         };
         assert!(sources_pinned(ok, &roots));
+        assert!(reads_generated(ok, &roots));
+        assert!(!reads_generated(
+            "x: y\n\n/h/registry/src/a/lib.rs:\n",
+            &roots
+        ));
         let bad = "x: y\n\n/h/registry/src/a/../../../../wt0/src/x.rs:\n";
         assert!(!sources_pinned(bad, &roots));
         // A relative source is only understood for workspace units.

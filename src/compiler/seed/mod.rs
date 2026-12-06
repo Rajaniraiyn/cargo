@@ -642,7 +642,12 @@ fn decide<'a>(
             Err(_) => return skip(Skip::Busy, skipped),
         }
     }
-    let inspected = inspect::inspect(&from, plan.unit, needles, roots)
+    // Generated code is named relative to the workspace only if the unit was
+    // remapped and the other build dir is inside the other workspace.
+    let generated_remapped = portable_paths::applies(build_runner.bcx, unit).is_ok()
+        && (source.root.starts_with(&source.ws)
+            || canonical(&source.root).starts_with(canonical(&source.ws)));
+    let inspected = inspect::inspect(&from, plan.unit, needles, roots, generated_remapped)
         .with_context(|| format!("failed to read {}", from.display()))?;
     match inspected {
         Ok(inspected) => {
