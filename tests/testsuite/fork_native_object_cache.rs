@@ -88,7 +88,13 @@ fn main() {
     }
     let mut obj = format!("OBJ {}\n{text}", defs.join(" "));
     if debug {
-        obj.push_str(&format!("DIR {}\n", std::env::current_dir().unwrap().display()));
+        // Like gcc: `$PWD` if it names the working directory, else the real path.
+        let cwd = std::env::current_dir().unwrap();
+        let dir = std::env::var("PWD")
+            .ok()
+            .filter(|p| fs::canonicalize(p).ok() == fs::canonicalize(&cwd).ok())
+            .unwrap_or_else(|| cwd.display().to_string());
+        obj.push_str(&format!("DIR {dir}\n"));
     }
     let out = out.unwrap_or_else(|| "a.o".to_string());
     fs::write(&out, obj).unwrap();
@@ -419,6 +425,34 @@ fn objects_naming_their_directory_are_not_shared() {
     assert_eq!(cc.compiles(), 1);
     cc.cargo(&b, "build --target-dir t3", "default").run();
     assert_eq!(cc.compiles(), 0);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn working_directory_through_a_symlink() {
+    // gcc writes `$PWD` as the compile directory when it is a symlinked
+    // spelling of the working directory, which the object scan can't relate
+    // to the checkout's real path. Such compiles are keyed by `$PWD`.
+    let cc = FakeCc::new();
+    let a = local_native();
+    let link = paths::root().join("link-to-foo");
+    std::os::unix::fs::symlink(a.root(), &link).unwrap();
+    cc.cargo(&a, "build", "default")
+        .env("NATIVE_FLAGS", "-g")
+        .env("PWD", &link)
+        .run();
+    assert_eq!(cc.compiles(), 1);
+    let obj = fs::read_to_string(find_object(&a.root().join("target"))).unwrap();
+    assert!(obj.contains(&format!("DIR {}", link.display())), "{obj}");
+
+    // The same checkout without the symlinked `$PWD` gets its own object.
+    cc.cargo(&a, "build --target-dir t2", "default")
+        .env("NATIVE_FLAGS", "-g")
+        .env_remove("PWD")
+        .run();
+    assert_eq!(cc.compiles(), 1);
+    let obj = fs::read_to_string(find_object(&a.root().join("t2"))).unwrap();
+    assert!(obj.contains(&format!("DIR {}", a.root().display())), "{obj}");
 }
 
 #[cargo_test]
