@@ -382,3 +382,77 @@ fn doc_with_artifact_dep_is_stable() {
         .run();
     assert!(p.root().join("target/doc/bar/index.html").is_file());
 }
+
+/// A proc macro and the binary both depend on `shared`.
+fn proc_macro_workspace() -> Project {
+    Package::new("shared", "1.0.0")
+        .file("src/lib.rs", "pub fn shared() -> u32 { 1 }")
+        .publish();
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                pm = { path = "pm" }
+                shared = "1.0"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "pm::answer!(); fn main() { println!(\"{}\", answer() + shared::shared()); }",
+        )
+        .file(
+            "pm/Cargo.toml",
+            r#"
+                [package]
+                name = "pm"
+                version = "0.1.0"
+                edition = "2021"
+
+                [lib]
+                proc-macro = true
+
+                [dependencies]
+                shared = "1.0"
+            "#,
+        )
+        .file(
+            "pm/src/lib.rs",
+            r#"
+                extern crate proc_macro;
+                use proc_macro::TokenStream;
+                #[proc_macro]
+                pub fn answer(_: TokenStream) -> TokenStream {
+                    format!("fn answer() -> u32 {{ {} }}", shared::shared() + 41).parse().unwrap()
+                }
+            "#,
+        )
+        .build()
+}
+
+#[cargo_test]
+fn check_after_build_shares_host_units() {
+    // Stock Cargo gives host units that are also runtime units their full
+    // debuginfo under `build` (to share them) but not under `check`, so the
+    // proc macro and its dependencies differ between the two commands.
+    let p = proc_macro_workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "default"));
+    assert_eq!(rustc_calls(&stderr), 0, "{stderr}");
+    p.process(&p.bin("foo"))
+        .with_stdout_data(str![[r#"
+43
+
+"#]])
+        .run();
+
+    let p = proc_macro_workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "stock").run();
+    let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "stock"));
+    assert!(stderr.contains("rustc --crate-name pm "), "{stderr}");
+}

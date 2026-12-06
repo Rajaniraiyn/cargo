@@ -156,3 +156,35 @@ Status: deferred to the opt-in `unify` preset
   with the unified features would change the program's features (policy
   item 1); reusing the test-feature units for `build` likewise. This is what
   the `unify` preset is for.
+
+## rust-analyzer: own build dir vs. sharing (2026-12-06, decided: share)
+
+Status: adopted as guidance; no automatic RA detection
+
+- **Options considered:** (a) detect rust-analyzer and give it its own build
+  dir, seeded from the CLI's or shared unit by unit through the per-unit
+  locks; (b) keep one build dir and make the CLI and RA reuse each other's
+  units.
+- **Measured (ripgrep, stock):** RA's flycheck (`check --workspace
+  --all-targets`) and the CLI don't invalidate each other: `RA → check` and
+  `RA → clippy` compile nothing, `check → RA` only what RA adds. What costs is
+  (1) duplicate compiles in different modes (build vs check), now removed by
+  `cross-command-reuse` after a build/test, and (2) feature differences from
+  `--workspace`/`--all-targets` (dev-dependencies), which are real
+  configuration differences.
+- **Decision:** (b). A separate dir (RA's own `rust-analyzer.cargo.targetDir`
+  setting) can only *add* compiles: everything the CLI built is compiled again
+  for RA, and the fork's `locking` already lets RA and the CLI run at once in
+  one dir without waiting on each other. Seeding a separate dir would copy the
+  units this deviation reuses in place. So the guidance is: leave
+  `rust-analyzer.cargo.targetDir` unset; if the CLI mostly runs `cargo test`
+  or `cargo build --workspace --all-targets`, flycheck afterwards is (almost)
+  free; `rust-analyzer.check.features`/`cargo.features` that differ from the
+  CLI's give separate units by necessity.
+- **Not verified with rust-analyzer itself** (no RA binary on the test
+  machine); its commands were reproduced by hand. RA's build-script pass
+  (`--compile-time-deps`, or a `RUSTC_WRAPPER` on older toolchains) only
+  builds host units, which are `Build` units in every mode and shared already.
+- **Revisit when:** RA sends something that tells cargo it's RA (it doesn't
+  today; `job-pool` uses `check --message-format=json` as a hint), or when
+  `unify` lands (then RA and CLI could resolve one feature set).
