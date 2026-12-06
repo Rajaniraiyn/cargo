@@ -100,6 +100,9 @@ deviations! {
     InstallReuse = "install-reuse", Default;
     /// Cache C/C++ objects compiled by build scripts (cc, cmake) across worktrees.
     NativeObjectCache = "native-object-cache", Default;
+    /// `check`, `clippy` (dependencies) and `doc` (dependencies) use the
+    /// units an earlier `build`/`test` left fresh instead of compiling their own.
+    CrossCommandReuse = "cross-command-reuse", Default;
 
     /// No debuginfo for dependencies.
     LeanDeps = "lean-deps", OptIn;
@@ -117,6 +120,9 @@ deviations! {
     DedupeDeps = "dedupe-deps", OptIn;
     /// Dev builds patch changed functions into the existing binary instead of relinking.
     HotPatch = "hot-patch", OptIn;
+    /// `portable-paths` also for units with debuginfo: debuggers resolve
+    /// workspace sources relative to their working directory.
+    PortableDebuginfo = "portable-debuginfo", OptIn;
 }
 
 impl Deviation {

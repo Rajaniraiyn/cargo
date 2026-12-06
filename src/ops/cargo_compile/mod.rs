@@ -42,8 +42,8 @@ use std::sync::Arc;
 use crate::compiler::UserIntent;
 use crate::compiler::unit_dependencies::build_unit_dependencies;
 use crate::compiler::unit_graph::{self, UnitDep, UnitGraph};
-use crate::compiler::{BuildConfig, BuildContext, BuildRunner, Compilation};
-use crate::compiler::{CompileKind, CompileTarget, RustcTargetData, Unit};
+use crate::compiler::{BuildConfig, BuildContext, Compilation};
+use crate::compiler::{CompileKind, CompileMode, CompileTarget, RustcTargetData, Unit};
 use crate::compiler::{DefaultExecutor, Executor, UnitInterner};
 use crate::compiler::{DepKindSet, UnitIndex};
 use crate::compiler::{TargetInfo, apply_env_config, standard_lib};
@@ -196,22 +196,35 @@ fn compile_ws<'a>(
         }
     }
 
-    let bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
+    let mut bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
 
     if options.build_config.unit_graph {
         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
         return Compilation::new(&bcx);
     }
     crate::workspace::gc::auto_gc(bcx.gctx);
-    let build_runner = BuildRunner::new(&bcx)?;
+    // Fork `cross-command-reuse`: use units an earlier `build` left fresh in
+    // place of check units.
+    let mut plan = crate::compiler::cross_command::plan(&mut bcx, &interner)?;
     if options.build_config.dry_run {
-        build_runner.dry_run()
-    } else {
+        return crate::compiler::cross_command::runner(&bcx, plan.as_ref())?.dry_run();
+    }
+    let mut whole_directory_lock = false;
+    loop {
+        let mut build_runner = crate::compiler::cross_command::runner(&bcx, plan.as_ref())?;
+        build_runner.whole_directory_lock = whole_directory_lock;
         match build_runner.compile(exec) {
+            // Fork `cross-command-reuse`: a reused unit changed between
+            // planning and locking. Nothing has run yet; compile the original
+            // graph instead.
+            Err(e) if plan.is_some() && crate::compiler::cross_command::Fallback::is(&e) => {
+                tracing::debug!("not reusing units: {e:?}");
+                plan.take().unwrap().restore(&mut bcx);
+            }
             // Fork `locking`: another process needs units this one uses while
             // this one needs units it uses. All our locks are released by now;
             // start over the stock way, after the other processes are done.
-            Err(e) if crate::compiler::unit_locks::Restart::is(&e) => {
+            Err(e) if !whole_directory_lock && crate::compiler::unit_locks::Restart::is(&e) => {
                 tracing::debug!("restarting: {e:?}");
                 ws.gctx().shell().status_with_color(
                     "Restarting",
@@ -219,11 +232,9 @@ fn compile_ws<'a>(
                      needs build units this one uses",
                     &crate::util::style::NOTE,
                 )?;
-                let mut build_runner = BuildRunner::new(&bcx)?;
-                build_runner.whole_directory_lock = true;
-                build_runner.compile(exec)
+                whole_directory_lock = true;
             }
-            result => result,
+            result => return result,
         }
     }
 }
@@ -553,6 +564,11 @@ pub fn create_bcx<'a, 'gctx>(
     // shared with build and artifact dependencies.
     //
     // NOTE: after this point, all units and the unit graph must be immutable.
+    // Fork `cross-command-reuse`: a check graph decides the debuginfo of host
+    // units like a build graph does, so `check` and `build` share them.
+    let check_counts_as_runtime = gctx
+        .fork()?
+        .is_enabled(crate::fork::Deviation::CrossCommandReuse);
     let (root_units, scrape_units, unit_graph) = rebuild_unit_graph_shared(
         interner,
         unit_graph,
@@ -560,6 +576,7 @@ pub fn create_bcx<'a, 'gctx>(
         &scrape_units,
         host_kind_requested.then_some(explicit_host_kind),
         build_config.compile_time_deps_only,
+        check_counts_as_runtime,
     );
 
     let units: Vec<_> = unit_graph.keys().sorted().collect();
@@ -858,6 +875,7 @@ fn rebuild_unit_graph_shared(
     scrape_units: &[Unit],
     to_host: Option<CompileKind>,
     compile_time_deps_only: bool,
+    check_counts_as_runtime: bool,
 ) -> (Vec<Unit>, Vec<Unit>, UnitGraph) {
     let mut result = UnitGraph::default();
 
@@ -882,6 +900,7 @@ fn rebuild_unit_graph_shared(
                 false,
                 to_host,
                 compile_time_deps_only,
+                check_counts_as_runtime,
             )
         })
         .collect();
@@ -911,6 +930,7 @@ fn traverse_and_share(
     unit_is_for_host: bool,
     to_host: Option<CompileKind>,
     compile_time_deps_only: bool,
+    check_counts_as_runtime: bool,
 ) -> Unit {
     if let Some(new_unit) = memo.get(unit) {
         // Already computed, no need to recompute.
@@ -939,6 +959,7 @@ fn traverse_and_share(
                 // its dependencies. And if not, we should compile compile time
                 // dependencies only.
                 skip_non_compile_time_deps,
+                check_counts_as_runtime,
             );
             new_dep_unit.hash(&mut dep_hash);
             UnitDep {
@@ -995,8 +1016,32 @@ fn traverse_and_share(
             unit.skip_non_compile_time_dep,
         );
 
+        // Fork `cross-command-reuse`: in a check graph the runtime counterpart
+        // of a library is a check unit. Treating it like the build unit a
+        // `cargo build` would have keeps the host unit identical in both
+        // commands (more debuginfo for a build dependency than stock `check`
+        // would give it; nothing the program does changes).
+        let shared_with_check = check_counts_as_runtime
+            && unit.mode == CompileMode::Build
+            && unit_graph.contains_key(&interner.intern(
+                &unit.pkg,
+                &unit.target,
+                unit_probe.profile.clone(),
+                unit_probe.kind,
+                CompileMode::Check { test: false },
+                unit.features.clone(),
+                unit.rustflags.clone(),
+                unit.rustdocflags.clone(),
+                unit.links_overrides.clone(),
+                unit.is_std,
+                unit.dep_hash,
+                unit.artifact,
+                unit.artifact_target_for_features,
+                unit.skip_non_compile_time_dep,
+            ));
+
         // We can now turn the deferred value into its actual final value.
-        profile.debuginfo = if unit_graph.contains_key(&unit_probe) {
+        profile.debuginfo = if unit_graph.contains_key(&unit_probe) || shared_with_check {
             // The unit is present in both build time and runtime subgraphs: we canonicalize its
             // level to the other unit's, thus ensuring reuse between the two to optimize build times.
             canonical_debuginfo

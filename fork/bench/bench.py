@@ -42,7 +42,8 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = Path(os.environ.get("CARGO_BENCH_ROOT", Path.home() / ".cache" / "cargo-fork-bench"))
 EDIT_MARKER = "\n// cargo-fork-bench edit\n"
 LOCK_WAIT = "Blocking waiting for file lock"
-SCENARIOS = ["identity", "cold", "warm", "branch", "concurrent", "worktrees", "worktrees-parallel", "install", "objcache"]
+SCENARIOS = ["identity", "paths", "cold", "warm", "branch", "concurrent", "cross-command", "worktrees",
+             "worktrees-parallel", "install", "objcache"]
 EXE = ".exe" if sys.platform == "win32" else ""
 
 
@@ -256,6 +257,110 @@ def artifact_manifest(target: Path) -> dict[str, str]:
         if p.suffix in keep or (p.suffix == "" and os.access(p, os.X_OK)):
             manifest[rel.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
     return manifest
+
+
+def path_independence(a: Path, b: Path) -> dict:
+    """Compare the units two checkouts of one commit built (`paths` scenario).
+
+    A unit directory (`<profile>/build/<pkg>/<hash>`) present in both is
+    *portable* if none of its outputs names checkout `a` or its build dir;
+    those must be byte-identical in `b`. Units that name their checkout are
+    expected to differ (debuginfo of non-remapped units, `env!` paths).
+    Fingerprint files are skipped (they carry per-build generation nonces), as
+    are rustc's `.d` files and a build script's `root-output` (absolute
+    paths Cargo itself relocates).
+    """
+    needles = {str(a).encode(), str(a.resolve()).encode()}
+    ta, tb = a / "target", b / "target"
+
+    def units(t: Path) -> dict[str, Path]:
+        out = {}
+        for build in t.glob("*/build"):
+            for unit in build.glob("*/*"):
+                if unit.is_dir():
+                    out[unit.relative_to(t).as_posix()] = unit
+        return out
+
+    def files(unit: Path) -> dict[str, bytes]:
+        out = {}
+        for p in unit.rglob("*"):
+            rel = p.relative_to(unit)
+            if not p.is_file() or p.is_symlink() or rel.parts[0] not in ("out", "run"):
+                continue
+            if p.suffix == ".d" or p.name in ("root-output", ".lock"):
+                continue
+            out[rel.as_posix()] = p.read_bytes()
+        return out
+
+    def scrub(data: bytes, unit: Path) -> bytes:
+        for spelling in {str(unit / "out"), (unit / "out").as_posix()}:
+            data = data.replace(spelling.encode(), b"OUT_DIR")
+        return data
+
+    def kind(unit: Path) -> str:
+        """`run` (build script run), `build-script` (its compilation) or `lib` (anything else)."""
+        names = [f.name for f in (unit / "fingerprint").glob("*.json")]
+        if any(n.startswith("run-build-script") for n in names):
+            return "run"
+        if any(n.startswith("build-script-") for n in names):
+            return "build-script"
+        return "lib"
+
+    def ident(unit: Path) -> tuple[str, str]:
+        return unit.parent.name.replace("-", "_"), kind(unit)
+
+    def deps_of(unit: Path) -> set[tuple[str, str]]:
+        """The units this one was built against, from its fingerprint: (package, kind)."""
+        own_pkg, own_kind = ident(unit)
+        out = set()
+        for f in (unit / "fingerprint").glob("*.json"):
+            try:
+                deps = json.loads(f.read_text()).get("deps", [])
+            except (OSError, ValueError):
+                continue
+            for d in deps:
+                if d[1] == "build_script_build":
+                    # A run depends on the script's compilation; a library on the run.
+                    out.add((own_pkg, "build-script" if own_kind == "run" else "run"))
+                else:
+                    out.add((d[1], "lib"))
+        return out
+
+    ua, ub = units(ta), units(tb)
+    res = {"portable_identical": [], "portable_differ": [], "not_portable": [], "not_portable_via_dep": [],
+           "only_a": sorted(ua.keys() - ub.keys()), "only_b": sorted(ub.keys() - ua.keys())}
+    names_checkout = set()
+    for key in sorted(ua.keys() & ub.keys()):
+        fa, fb = files(ua[key]), files(ub[key])
+        names = any(n in scrub(data, ua[key]) for data in fa.values() for n in needles)
+        if names:
+            res["not_portable"].append(key)
+            names_checkout.add(key)
+    # A unit built against a path-dependent one is path-dependent too, even if
+    # it names no path (its crate hash includes the dependency's). Seeding
+    # only copies a unit whose dependencies are all copied. Matched by package
+    # and kind, not by hash, so this can only over-approximate.
+    tainted = set(names_checkout)
+    changed = True
+    while changed:
+        changed = False
+        bad = {ident(ua[k]) for k in tainted}
+        for key in sorted(ua.keys() & ub.keys()):
+            if key not in tainted and deps_of(ua[key]) & bad:
+                tainted.add(key)
+                changed = True
+    for key in sorted(ua.keys() & ub.keys()):
+        if key in names_checkout:
+            continue
+        if key in tainted:
+            res["not_portable_via_dep"].append(key)
+            continue
+        fa, fb = files(ua[key]), files(ub[key])
+        # A build script's stdout names its own OUT_DIR (Cargo relocates it).
+        same = fa.keys() == fb.keys() and all(
+            scrub(fa[k], ua[key]) == scrub(fb[k], ub[key]) for k in fa)
+        res["portable_identical" if same else "portable_differ"].append(key)
+    return res
 
 
 def rmtree(path: Path):
@@ -483,6 +588,38 @@ class Bench:
         self.step("warm", "test --no-run", cmd("test", "test", "--no-run"), home, [tgt])
         self.cleanup(d)
 
+    def run_cross_command(self):
+        """The commands people and agents mix in one workspace, one after another.
+
+        Each step runs after all the previous ones in the same target dir, so it
+        shows what a command compiles that an earlier, different command already
+        compiled (or invalidated). The RA-like step is rust-analyzer's flycheck
+        without `--workspace` (some workspaces have members that need nightly).
+        """
+        d = self.scenario_dir("cross-command")
+        home = self.warm_home()
+        src = self.checkout(d / "src")
+        self.prefetch(src, home)
+        tgt = src / "target"
+        sc = "cross-command"
+        cmd = lambda label, *args: [self.cargo_cmd(sc, label, list(args), src)]
+        self.step(sc, "build (empty target)", cmd("build", "build"), home, [tgt])
+        self.step(sc, "check after build", cmd("check", "check"), home, [tgt])
+        self.step(sc, "clippy after check", cmd("clippy", "clippy"), home)
+        self.step(sc, "check after clippy", cmd("check-2", "check"), home)
+        self.step(sc, "doc --no-deps", cmd("doc", "doc", "--no-deps"), home)
+        self.step(sc, "test --no-run", cmd("test", "test", "--no-run"), home, [tgt])
+        self.step(sc, "RA-like check after test",
+                  cmd("ra", "check", "--all-targets", "--message-format=json"), home, [tgt])
+        self.edit(src, self.project.leaf)
+        self.step(sc, "edit leaf, build", cmd("edit-build", "build"), home)
+        self.step(sc, "check after edit+build", cmd("edit-check", "check"), home)
+        self.edit(src, self.project.leaf)
+        self.step(sc, "edit leaf, check", cmd("edit2-check", "check"), home)
+        self.step(sc, "build after edit+check", cmd("edit2-build", "build"), home)
+        self.step(sc, "check after that build", cmd("edit2-check2", "check"), home, [tgt])
+        self.cleanup(d)
+
     def run_identity(self):
         """Build without incremental (whose output is not reproducible) and hash every artifact.
 
@@ -503,6 +640,40 @@ class Bench:
         path = self.root / "results" / f"{self.run_id}-{self.project.name}-{self.variant}-manifest.json"
         path.write_text(json.dumps(manifest, indent=1))
         rmtree(d)  # the next variant needs this exact path
+
+    def run_paths(self):
+        """Build one commit at two paths of different lengths and compare the units.
+
+        The second build has seeding off, so it compiles everything itself.
+        Every unit the fork calls portable (names neither checkout) must be
+        byte-identical; see `path_independence`.
+        """
+        d = self.scenario_dir("paths")
+        home = self.warm_home()
+        a = self.checkout(d / "a")
+        b = self.checkout(d / "a-checkout-at-a-longer-path" / "b")
+        self.prefetch(a, home)
+        args = ["build", "--config", "build.incremental=false"]
+        self.step("paths", "build at path a", [self.cargo_cmd("paths", "build-a", args, a)], home)
+        self.step("paths", "build at path b", [self.cargo_cmd(
+            "paths", "build-b", [*args, "--config", 'fork.disable=["shared-store"]'], b)], home)
+        res = path_independence(a, b)
+        summary = {k: len(v) for k, v in res.items()}
+        rec = {"type": "paths", "project": self.project.name, "variant": self.variant, "os": sys.platform,
+               "repeat": self.repeat_index, **summary, "portable_differ_units": res["portable_differ"],
+               "not_portable_units": res["not_portable"], "only_a_units": res["only_a"]}
+        self.out.write(json.dumps(rec) + "\n")
+        self.out.flush()
+        verdict = "FAILED" if res["portable_differ"] else "ok"
+        print(f"  {'paths':<18} {'path independence':<26} {verdict}: "
+              f"{summary['portable_identical']} portable units identical, "
+              f"{summary['portable_differ']} portable but different, "
+              f"{summary['not_portable']} name their checkout, "
+              f"{summary['not_portable_via_dep']} depend on one that does, "
+              f"{summary['only_a']} only at a (path-dependent hash)", file=sys.stderr)
+        for k in res["portable_differ"][:20]:
+            print(f"    portable but different: {k}", file=sys.stderr)
+        self.cleanup(d)
 
     def run_branch(self):
         d = self.scenario_dir("branch")
@@ -637,7 +808,7 @@ def cmd_run(args):
     projects = load_projects()
     root = args.root.resolve()
     toolchain_bin = find_toolchain_bin(args.toolchain_bin)
-    variants = {"stock": toolchain_bin / f"cargo{EXE}"}
+    variants = {} if args.no_stock else {"stock": toolchain_bin / f"cargo{EXE}"}
     for v in args.cargo:
         label, _, path = v.partition("=")
         variants[label] = Path(path).resolve()
@@ -769,6 +940,8 @@ def main():
     run.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=f"work and results directory ({DEFAULT_ROOT})")
     run.add_argument("--run-id", help="name for the results file (default: a timestamp)")
     run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--no-stock", action="store_true",
+                     help="don't run the toolchain's own cargo (compare --cargo variants only)")
     run.add_argument("--worktrees", type=int, default=4, help="worktree count for the worktree scenarios")
     run.add_argument("--jobs", type=int, help="CARGO_BUILD_JOBS (default: cargo's)")
     run.add_argument("--keep", action="store_true", help="keep checkouts and targets after each scenario")

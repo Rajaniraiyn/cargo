@@ -24,6 +24,7 @@ leaves it unset and puts rustup's proxies first on `PATH`, like a user whose
 | Scenario | Steps |
 |---|---|
 | `identity` | Non-incremental `build --all-targets` at a fixed path with a fixed `CARGO_HOME`, then every artifact is hashed. `identity` compares two variants, e.g. stock against the fork in stock mode (`--variant-env fork-stock:CARGO_FORK_MODE=stock`). |
+| `paths` | Non-incremental `build` of one commit at two paths of different lengths (the second with seeding off), then every unit directory present in both is compared. A unit is *portable* if none of its outputs names the first checkout; every portable unit must be byte-identical (`path independence` line; `FAILED` otherwise). Units that name their checkout (debuginfo without `portable-debuginfo`, `env!` paths) are counted separately. |
 | `cold` | `fetch` and `build` with an empty `CARGO_HOME` and target dir |
 | `warm` | Build with an empty target dir, no-op build, edit and undo in a leaf crate and in a core crate, then `check`, `clippy` and `test --no-run` after the build |
 | `branch` | Build, switch to an older revision, switch back |
@@ -62,9 +63,11 @@ How bytes written are counted on each OS:
 | Windows | the step's job object | Includes pipe and console writes |
 | macOS | the whole machine's disks | macOS has no per-tree counter, so use an idle machine |
 
-Incremental builds are not byte-reproducible. Neither are builds in different
-directories, because absolute paths end up in artifacts. So output identity is
-only checked by the `identity` scenario, which avoids both.
+Incremental builds are not byte-reproducible. In stock Cargo neither are
+builds in different directories, because absolute paths end up in artifacts.
+So stock-mode output identity is checked by the `identity` scenario, which
+avoids both, and the fork's path independence (`portable-paths`) by the
+`paths` scenario, which compares only the units that name no checkout path.
 
 ## In CI
 
