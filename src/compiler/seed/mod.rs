@@ -17,12 +17,19 @@
 //!   Cargo itself relocates: a build script's `OUT_DIR` in `run/stdout` and
 //!   `run/root-output`, and rustc's `.d` files, which are rewritten.
 //!
-//! Workspace members and path dependencies are never copied. With mtime-based
-//! freshness (`build.fingerprint = "mtime"`, or `content-freshness` off), a
-//! source file that differs between the checkouts but is older than the copied
-//! unit would make a stale unit look fresh. With content freshness that hazard
-//! is gone, but their artifacts name the checkout (debuginfo, rmeta source
-//! paths), so they would fail the path check anyway until `portable-paths`.
+//! Workspace members and path dependencies inside the workspace are copied
+//! too when both `content-freshness` and `portable-paths` are on and the unit
+//! was built with the workspace root remapped ([`portable_paths`]). Their
+//! directory name doesn't depend on the checkout path, and content freshness
+//! makes Cargo compare the content of every source a copied unit was built
+//! from, so a unit is reused exactly when its sources, flags and dependencies
+//! match: keyed by content, not by path. Without content freshness (mtime
+//! freshness) a source that differs between the checkouts but is older than
+//! the copied unit would look fresh, so path units are never copied then.
+//!
+//! Other checkouts are the git worktrees of the repository, and any other
+//! checkout of the same workspace that recorded itself in `CARGO_HOME`
+//! (separate clones, copies without git; see [`siblings::Records`]).
 //!
 //! The other checkout's build directory is locked (shared) while it is read,
 //! so a half-written unit is never copied. Units are staged next to the
@@ -47,6 +54,7 @@ use cargo_util::collections::HashMap;
 use cargo_util::paths;
 
 use self::inspect::{Inspected, Needles, Skip, Treatment};
+use crate::compiler::portable_paths;
 use crate::compiler::{BuildContext, BuildRunner, CompileKind, Unit};
 use crate::fork::Deviation;
 use crate::util::HumanBytes;
@@ -180,9 +188,22 @@ struct Planned<'a> {
     dest: PathBuf,
 }
 
+/// Another checkout of this workspace.
+struct Other {
+    /// The top of its checkout: its git worktree, or else its workspace root.
+    /// Units must not mention anything below it.
+    checkout: PathBuf,
+    /// Its workspace root.
+    ws: PathBuf,
+    /// Its build root, if recorded.
+    build: Option<PathBuf>,
+}
+
 /// Another checkout's build root that could be seeded from.
 struct Source {
     checkout: PathBuf,
+    /// Its workspace root.
+    ws: PathBuf,
     root: PathBuf,
     /// How many of the planned units it has.
     matches: usize,
@@ -199,19 +220,59 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
         return Ok(Outcome::Quiet("the build directory is on NFS".into()));
     }
 
-    let Some(checkout) = siblings::find(ws_root) else {
-        return Ok(Outcome::Quiet("not in a git checkout".into()));
+    let fork = gctx.fork()?;
+    // Workspace and path units need content freshness to be judged soundly,
+    // and the workspace root remapped to be the same in every checkout.
+    let path_units = build_runner.fork_content && fork.is_enabled(Deviation::PortablePaths);
+
+    let checkout = siblings::find(ws_root);
+    let (checkout_root, ws_rel) = match &checkout {
+        Some(c) => match ws_root.strip_prefix(&c.root) {
+            Ok(rel) => (c.root.clone(), rel.to_path_buf()),
+            Err(_) => (ws_root.to_path_buf(), PathBuf::new()),
+        },
+        None => (ws_root.to_path_buf(), PathBuf::new()),
     };
-    if checkout.others.is_empty() {
+    let ours = canonical(ws_root);
+    let mut others: Vec<Other> = Vec::new();
+    if let Some(checkout) = &checkout {
+        for other in &checkout.others {
+            others.push(Other {
+                checkout: other.clone(),
+                ws: other.join(&ws_rel),
+                build: None,
+            });
+        }
+    }
+    let records = siblings::Records::new(
+        &gctx.cargo_home().as_path_unlocked().join(".fork").join("checkouts"),
+        workspace_identity(bcx),
+    );
+    for recorded in records.read() {
+        let real = canonical(&recorded.ws);
+        if real == ours || others.iter().any(|o| canonical(&o.ws) == real) {
+            continue;
+        }
+        let checkout = siblings::find(&recorded.ws)
+            .map(|c| c.root)
+            .filter(|top| recorded.ws.starts_with(top))
+            .unwrap_or_else(|| recorded.ws.clone());
+        others.push(Other {
+            checkout,
+            ws: recorded.ws,
+            build: Some(recorded.build),
+        });
+    }
+    // Let later checkouts of this workspace find this one. Only done for a
+    // new build directory, so ordinary builds write nothing.
+    if let Err(e) = records.record(ws_root, &build_root) {
+        tracing::debug!("could not record this checkout: {e}");
+    }
+    if others.is_empty() {
         return Ok(Outcome::Quiet(
-            "no other worktree of this repository".into(),
+            "no other checkout of this workspace".into(),
         ));
     }
-    let Ok(ws_rel) = ws_root.strip_prefix(&checkout.root) else {
-        return Ok(Outcome::Quiet(
-            "the workspace is not inside its checkout".into(),
-        ));
-    };
 
     // Where packages from a registry or git live. A unit is only reusable if
     // its package comes from here.
@@ -235,8 +296,25 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
         let pinned = (source.is_registry() || source.is_git())
             && pinned_roots.iter().any(|r| unit.pkg.root().starts_with(r));
         if !pinned {
-            *skipped.entry("workspace or path package").or_default() += 1;
-            continue;
+            // A path package's unit directory is named after its path relative
+            // to the workspace root, so it only matches inside the workspace.
+            let why = if !path_units {
+                Some("workspace or path package")
+            } else if !source.is_path() || !unit.pkg.root().starts_with(ws_root) {
+                Some("package outside the workspace and CARGO_HOME")
+            } else {
+                match portable_paths::applies(bcx, unit) {
+                    Ok(()) => None,
+                    Err(portable_paths::Skip::Debuginfo) => {
+                        Some("workspace unit with debuginfo (see `portable-debuginfo`)")
+                    }
+                    Err(_) => Some("workspace unit built without portable paths"),
+                }
+            };
+            if let Some(why) = why {
+                *skipped.entry(why).or_default() += 1;
+                continue;
+            }
         }
         let fingerprint = build_runner.files().fingerprint_dir(unit);
         let Some(dest) = fingerprint.parent() else {
@@ -255,7 +333,7 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
         );
     }
     if planned.is_empty() {
-        return Ok(Outcome::Nothing("no registry or git units to reuse".into()));
+        return Ok(Outcome::Nothing("no units that can be reused".into()));
     }
 
     // Every build root of every other checkout that has some of those units.
@@ -280,14 +358,15 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
         .collect();
     let ours = canonical(&build_root);
     let mut sources: Vec<Source> = Vec::new();
-    for other in &checkout.others {
-        let other_ws = other.join(ws_rel);
+    for other in &others {
+        let other_ws = &other.ws;
         if !other_ws.join(&manifest_name).is_file() {
             continue;
         }
         let mut candidates = Vec::new();
-        if let Ok(rel) = build_root.strip_prefix(&checkout.root) {
-            candidates.push(other.join(rel));
+        candidates.extend(other.build.clone());
+        if let Ok(rel) = build_root.strip_prefix(&checkout_root) {
+            candidates.push(other.checkout.join(rel));
         }
         if let Ok(Some(dir)) = gctx.build_dir(&other_ws.join(&manifest_name)) {
             candidates.push(dir.into_path_unlocked());
@@ -312,7 +391,8 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
                 .max()
                 .unwrap_or(std::time::UNIX_EPOCH);
             sources.push(Source {
-                checkout: other.clone(),
+                checkout: other.checkout.clone(),
+                ws: other_ws.clone(),
                 root,
                 matches,
                 modified,
@@ -321,7 +401,7 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
     }
     if sources.is_empty() {
         return Ok(Outcome::Nothing(
-            "no other worktree has built any of the units this build needs".into(),
+            "no other checkout has built any of the units this build needs".into(),
         ));
     }
     // The most units, then the most recently built.
@@ -331,7 +411,14 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
     for source in &sources {
         match lock_source(&source.root, &profile_rels)? {
             Some(locks) => {
-                let report = seed_from(build_runner, source, &planned, skipped, &profile_rels)?;
+                let report = seed_from(
+                    build_runner,
+                    source,
+                    &planned,
+                    skipped,
+                    &profile_rels,
+                    path_units,
+                )?;
                 drop(locks);
                 return Ok(report);
             }
@@ -379,6 +466,7 @@ fn seed_from<'a>(
     planned: &HashMap<&'a Unit, Planned<'a>>,
     mut skipped: HashMap<&'static str, usize>,
     profile_rels: &[PathBuf],
+    path_units: bool,
 ) -> CargoResult<Outcome> {
     let bcx = build_runner.bcx;
     let build_root = bcx.ws.build_dir().into_path_unlocked();
@@ -393,6 +481,17 @@ fn seed_from<'a>(
     .flat_map(|fs| spellings(fs.as_path_unlocked()))
     .collect();
     let generated_roots = spellings(&source.root);
+    let workspace_roots = if path_units {
+        spellings(&source.ws)
+    } else {
+        Vec::new()
+    };
+    let roots = Roots {
+        pinned: &pinned_roots,
+        generated: &generated_roots,
+        workspace: &workspace_roots,
+        rel_base: path_units.then_some(source.ws.as_path()),
+    };
 
     // Decide every unit before copying anything, so an error leaves nothing
     // half-done. A unit is seeded only if its dependencies are.
@@ -406,8 +505,7 @@ fn seed_from<'a>(
             planned,
             source,
             &needles,
-            &pinned_roots,
-            &generated_roots,
+            &roots,
             &mut decided,
             &mut skipped,
         )?;
@@ -436,6 +534,8 @@ fn seed_from<'a>(
             out_dir: out_dir.as_deref(),
             source_roots: &generated_roots,
             build_root: &build_root,
+            source_workspaces: &workspace_roots,
+            workspace: bcx.ws.root(),
         };
         let staged = staging_root.join(&plan.rel);
         match copy_unit(&mut materializer, &from, &staged, inspected, &rewrite)
@@ -480,8 +580,7 @@ fn decide<'a>(
     planned: &HashMap<&'a Unit, Planned<'a>>,
     source: &Source,
     needles: &Needles,
-    pinned_roots: &[PathBuf],
-    generated_roots: &[PathBuf],
+    roots: &Roots<'_>,
     decided: &mut HashMap<&'a Unit, Option<(Inspected, Vec<File>)>>,
     skipped: &mut HashMap<&'static str, usize>,
 ) -> CargoResult<bool> {
@@ -501,8 +600,7 @@ fn decide<'a>(
             planned,
             source,
             needles,
-            pinned_roots,
-            generated_roots,
+            roots,
             decided,
             skipped,
         )? {
@@ -532,7 +630,7 @@ fn decide<'a>(
             Err(_) => return skip(Skip::Busy, skipped),
         }
     }
-    let inspected = inspect::inspect(&from, plan.unit, needles, pinned_roots, generated_roots)
+    let inspected = inspect::inspect(&from, plan.unit, needles, roots)
         .with_context(|| format!("failed to read {}", from.display()))?;
     match inspected {
         Ok(inspected) => {
@@ -551,6 +649,10 @@ struct Rewrite<'a> {
     source_roots: &'a [PathBuf],
     /// This build root.
     build_root: &'a Path,
+    /// The spellings of the source workspace root, when path units are seeded.
+    source_workspaces: &'a [PathBuf],
+    /// This workspace root.
+    workspace: &'a Path,
 }
 
 fn copy_unit(
@@ -591,13 +693,18 @@ fn copy_unit(
                 m.write_like(&src, &dst, &data)?;
             }
             Treatment::DepInfo => {
-                let mut data = fs::read(&src)?;
-                let new = paths::path2bytes(rewrite.build_root).map_err(io::Error::other)?;
+                let data = fs::read(&src)?;
+                let bytes = |p: &Path| paths::path2bytes(p).map(<[u8]>::to_vec);
+                let mut pairs = Vec::new();
+                let build_root = bytes(rewrite.build_root).map_err(io::Error::other)?;
                 for old in rewrite.source_roots {
-                    let old = paths::path2bytes(old).map_err(io::Error::other)?;
-                    data = replace_all(&data, old, new);
+                    pairs.push((bytes(old).map_err(io::Error::other)?, build_root.clone()));
                 }
-                m.write_like(&src, &dst, &data)?;
+                let ws = bytes(rewrite.workspace).map_err(io::Error::other)?;
+                for old in rewrite.source_workspaces {
+                    pairs.push((bytes(old).map_err(io::Error::other)?, ws.clone()));
+                }
+                m.write_like(&src, &dst, &replace_many(&data, &pairs))?;
             }
         }
     }
@@ -622,6 +729,67 @@ fn publish(staged: &Path, dest: &Path) -> io::Result<bool> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Replaces every occurrence of each `from` with its `to` in one pass, the
+/// longest match first, so a replacement is never replaced again (our path
+/// may start with the other checkout's).
+fn replace_many(data: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        let best = pairs
+            .iter()
+            .filter(|(from, _)| !from.is_empty() && data[i..].starts_with(from))
+            .max_by_key(|(from, _)| from.len());
+        match best {
+            Some((from, to)) => {
+                out.extend_from_slice(to);
+                i += from.len();
+            }
+            None => {
+                out.push(data[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A hash of the workspace's members, shared by every copy of the workspace
+/// (see [`siblings::Records`]).
+fn workspace_identity(bcx: &BuildContext<'_, '_>) -> u64 {
+    let root = bcx.ws.root();
+    let mut members: Vec<(String, String, String)> = bcx
+        .ws
+        .members()
+        .map(|p| {
+            let rel = p
+                .manifest_path()
+                .strip_prefix(root)
+                .unwrap_or(p.manifest_path());
+            (
+                p.name().to_string(),
+                p.version().to_string(),
+                rel.to_string_lossy().replace('\\', "/"),
+            )
+        })
+        .collect();
+    members.sort();
+    crate::util::hash_u64(members)
+}
+
+/// Where the sources of a unit may be, in the other checkout.
+pub struct Roots<'a> {
+    /// `CARGO_HOME`'s registry and git sources.
+    pub pinned: &'a [PathBuf],
+    /// The other build root (generated sources).
+    pub generated: &'a [PathBuf],
+    /// The other workspace root, when path units are seeded.
+    pub workspace: &'a [PathBuf],
+    /// What relative paths in rustc's `.d` are relative to (rustc's working
+    /// directory for path units), when path units are seeded.
+    pub rel_base: Option<&'a Path>,
 }
 
 fn replace_all(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -664,7 +832,20 @@ impl Drop for RemoveOnDrop {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_all;
+    use super::{replace_all, replace_many};
+
+    #[test]
+    fn replaces_in_one_pass() {
+        let pairs = [
+            (b"/x/wt".to_vec(), b"/x/wt-2".to_vec()),
+            (b"/x/wt/target".to_vec(), b"/x/wt-2/target".to_vec()),
+        ];
+        assert_eq!(
+            replace_many(b"a /x/wt/src b /x/wt/target/c", &pairs),
+            b"a /x/wt-2/src b /x/wt-2/target/c"
+        );
+        assert_eq!(replace_many(b"none", &pairs), b"none");
+    }
 
     #[test]
     fn replaces_every_occurrence() {

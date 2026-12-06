@@ -1,4 +1,5 @@
-//! Finding other checkouts of the same repository: the other git worktrees.
+//! Finding other checkouts of the same repository: the other git worktrees,
+//! and other checkouts of the same workspace recorded in `CARGO_HOME`.
 //!
 //! This reads `.git` files directly instead of running `git worktree list`,
 //! so it costs a few `stat`s and small reads, and works without `git` on PATH.
@@ -114,6 +115,83 @@ fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// At most this many checkouts are remembered per workspace identity.
+const MAX_RECORDED: usize = 32;
+
+/// A checkout of a workspace that built here, recorded in `CARGO_HOME`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Recorded {
+    /// Its workspace root.
+    pub ws: PathBuf,
+    /// Its build directory root.
+    pub build: PathBuf,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct RecordFile {
+    v: u32,
+    checkouts: Vec<Recorded>,
+}
+
+/// Separate clones and plain copies of a repository aren't linked the way git
+/// worktrees are, so each workspace that starts with an empty build directory
+/// records itself in `<dir>/<identity>.json` (`$CARGO_HOME/.fork/checkouts`).
+/// The identity is a hash of the workspace's members (name, version and
+/// manifest path relative to the root), so copies of one workspace share it.
+/// Nothing depends on the identity being exact: a unit copied from an
+/// unrelated workspace is judged by its fingerprint like any other, which
+/// compares the content of every source it was built from.
+pub struct Records {
+    file: PathBuf,
+}
+
+impl Records {
+    pub fn new(dir: &Path, identity: u64) -> Records {
+        Records {
+            file: dir.join(format!("{identity:016x}.json")),
+        }
+    }
+
+    /// The recorded checkouts whose manifest still exists, most recent first.
+    pub fn read(&self) -> Vec<Recorded> {
+        let Ok(text) = fs::read_to_string(&self.file) else {
+            return Vec::new();
+        };
+        let Ok(file) = serde_json::from_str::<RecordFile>(&text) else {
+            return Vec::new();
+        };
+        file.checkouts
+            .into_iter()
+            .filter(|r| r.ws.is_absolute() && r.ws.join("Cargo.toml").is_file())
+            .collect()
+    }
+
+    /// Records a checkout first, dropping ones that no longer exist. Two
+    /// builds recording at once may lose one entry; it is only a hint.
+    pub fn record(&self, ws: &Path, build: &Path) -> std::io::Result<()> {
+        let mut checkouts = self.read();
+        let new = Recorded {
+            ws: ws.to_path_buf(),
+            build: build.to_path_buf(),
+        };
+        if checkouts.first() == Some(&new) {
+            return Ok(());
+        }
+        checkouts.retain(|r| r != &new);
+        checkouts.insert(0, new);
+        checkouts.truncate(MAX_RECORDED);
+        let data = serde_json::to_vec(&RecordFile { v: 1, checkouts })
+            .map_err(std::io::Error::other)?;
+        let dir = self.file.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(".{}.tmp", std::process::id()));
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, &self.file).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +237,27 @@ mod tests {
 
         let found = find(&main).expect("main is a checkout");
         assert_eq!(sorted(&found.others), sorted(&[wt1, wt2]), "{found:?}");
+    }
+
+    #[test]
+    fn records_checkouts_most_recent_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = |n: &str| {
+            let d = tmp.path().join(n);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("Cargo.toml"), "").unwrap();
+            d
+        };
+        let (a, b) = (ws("a"), ws("b"));
+        let records = Records::new(&tmp.path().join("rec"), 7);
+        assert!(records.read().is_empty());
+        records.record(&a, &a.join("target")).unwrap();
+        records.record(&b, &b.join("target")).unwrap();
+        records.record(&a, &a.join("target")).unwrap();
+        let got: Vec<_> = records.read().into_iter().map(|r| r.ws).collect();
+        assert_eq!(got, vec![a.clone(), b.clone()]);
+        fs::remove_dir_all(&b).unwrap();
+        let got: Vec<_> = records.read().into_iter().map(|r| r.ws).collect();
+        assert_eq!(got, vec![a]);
     }
 }
