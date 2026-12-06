@@ -53,6 +53,7 @@ pub mod into_url;
 mod into_url_with_base;
 mod io;
 pub mod job;
+pub mod job_pool;
 mod local_poll_adapter;
 pub use local_poll_adapter::LocalPollAdapter;
 mod lockserver;

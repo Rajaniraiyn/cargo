@@ -207,7 +207,24 @@ fn compile_ws<'a>(
     if options.build_config.dry_run {
         build_runner.dry_run()
     } else {
-        build_runner.compile(exec)
+        match build_runner.compile(exec) {
+            // Fork `locking`: another process needs units this one uses while
+            // this one needs units it uses. All our locks are released by now;
+            // start over the stock way, after the other processes are done.
+            Err(e) if crate::compiler::unit_locks::Restart::is(&e) => {
+                tracing::debug!("restarting: {e:?}");
+                ws.gctx().shell().status_with_color(
+                    "Restarting",
+                    "with the whole build directory locked, because another cargo process \
+                     needs build units this one uses",
+                    &crate::util::style::NOTE,
+                )?;
+                let mut build_runner = BuildRunner::new(&bcx)?;
+                build_runner.whole_directory_lock = true;
+                build_runner.compile(exec)
+            }
+            result => result,
+        }
     }
 }
 
