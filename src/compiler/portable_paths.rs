@@ -82,7 +82,10 @@ pub fn applies(bcx: &BuildContext<'_, '_>, unit: &Unit) -> Result<(), Skip> {
     if unit.mode.is_doc() || unit.mode.is_doc_test() || unit.mode.is_doc_scrape() {
         return Err(Skip::Doc);
     }
-    if unit.is_std {
+    // `cargo install` of a registry package: the "workspace root" is the
+    // package in `CARGO_HOME`, whose diagnostics must keep naming it in full.
+    // Scripts aren't shared either.
+    if unit.is_std || bcx.ws.is_ephemeral() || bcx.ws.root_maybe().is_embedded() {
         return Err(Skip::Unusual);
     }
     if unit.profile.trim_paths != TomlTrimPaths::None {

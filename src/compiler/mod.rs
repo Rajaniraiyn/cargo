@@ -1418,6 +1418,11 @@ fn build_base_args(
 
     add_path_args(bcx.ws, unit, cmd);
     add_error_format_and_color(build_runner, cmd);
+    // Fork (`portable-paths`): name files relative to the workspace root.
+    // (Next to the error-format flags, which tests match with `[..]`.)
+    if portable_paths::applies(bcx, unit).is_ok() {
+        cmd.args(&portable_paths::remap_args(bcx));
+    }
     add_allow_features(build_runner, cmd);
 
     let mut contains_dy_lib = false;
@@ -1513,10 +1518,6 @@ fn build_base_args(
     }
 
     trim_paths_args(cmd, build_runner, unit, &trim_paths)?;
-    // Fork (`portable-paths`): name files relative to the workspace root.
-    if portable_paths::applies(bcx, unit).is_ok() {
-        cmd.args(&portable_paths::remap_args(bcx));
-    }
 
     match compute_cap_lints(bcx, unit) {
         None | Some(CapLints::Warn) => {
