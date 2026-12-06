@@ -2439,7 +2439,11 @@ fn doc_lib_true() {
         .file("bar/src/main.rs", "fn main() {}")
         .build();
 
+    // Fork: `cross-command-reuse` replaces the check unit of `bar` by the build
+    // unit the artifact dependency needs, so only one rmeta is written; pin
+    // stock behaviour (`fork_cross_command::doc_with_artifact_dep_is_stable`).
     p.cargo("doc")
+        .env("CARGO_FORK_DISABLE", "cross-command-reuse")
         .arg("-Zbindeps")
         .masquerade_as_nightly_cargo(&["bindeps"])
         .with_stderr_data(str![[r#"
@@ -2466,6 +2470,7 @@ fn doc_lib_true() {
     );
 
     p.cargo("doc")
+        .env("CARGO_FORK_DISABLE", "cross-command-reuse")
         .arg("-Zbindeps")
         .masquerade_as_nightly_cargo(&["bindeps"])
         .with_stderr_data(str![[r#"

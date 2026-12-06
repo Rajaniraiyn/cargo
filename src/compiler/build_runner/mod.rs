@@ -117,6 +117,14 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Use stock's whole-directory lock even if the `locking` deviation is
     /// on: set when restarting after [`super::unit_locks::Restart`].
     pub whole_directory_lock: bool,
+
+    /// Fork `cross-command-reuse`: build units standing in for check units,
+    /// and the check unit each replaces (see [`super::cross_command`]).
+    pub substitutes: HashMap<Unit, Unit>,
+
+    /// Fork `cross-command-reuse`: this runner only computes fingerprints to
+    /// see what can be reused, and must not change anything on disk.
+    pub fork_probe: bool,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -182,6 +190,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             locking: LockingMode::Coarse,
             unit_locks: None,
             whole_directory_lock: false,
+            substitutes: HashMap::default(),
+            fork_probe: false,
         })
     }
 
@@ -247,6 +257,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         }
 
         custom_build::build_map(&mut self)?;
+        // Fork `cross-command-reuse`: the build units used in place of check
+        // units must still be fresh now that they are locked.
+        if !self.substitutes.is_empty() {
+            super::cross_command::verify(&mut self)?;
+        }
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();
 
@@ -903,7 +918,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 .collect::<Vec<_>>();
             let metadata_unit = matching_units
                 .iter()
-                .find(|other| other.mode.is_check())
+                .find(|other| other.mode.is_check() || self.substitutes.contains_key(other))
                 .or_else(|| matching_units.iter().find(|other| other.mode.is_doc()))
                 .unwrap_or(&unit);
             self.metadata_for_doc_units

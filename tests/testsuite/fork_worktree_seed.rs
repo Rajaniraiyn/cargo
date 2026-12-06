@@ -119,8 +119,8 @@ fn out_dir_of(build: &Path, pkg: &str) -> PathBuf {
 
 #[cargo_test]
 fn worktree_is_seeded_and_fresh() {
-    // Tests a deviation; the testsuite's stock mode turns it off.
     if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
         return;
     }
     let (p, wt1) = setup();
@@ -215,8 +215,8 @@ fn disabled_deviation_does_not_seed() {
 
 #[cargo_test]
 fn custom_target_dir_is_seeded() {
-    // Tests a deviation; the testsuite's stock mode turns it off.
     if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
         return;
     }
     let (p, wt1) = setup();
@@ -252,8 +252,8 @@ fn custom_target_dir_is_seeded() {
 
 #[cargo_test]
 fn the_source_is_not_changed() {
-    // Tests a deviation; the testsuite's stock mode turns it off.
     if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
         return;
     }
     let (p, wt1) = setup();
@@ -277,8 +277,8 @@ fn the_source_is_not_changed() {
 
 #[cargo_test]
 fn busy_source_is_not_seeded() {
-    // Tests a deviation; the testsuite's stock mode turns it off.
     if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
         return;
     }
     let (p, wt1) = setup();
@@ -297,8 +297,8 @@ fn busy_source_is_not_seeded() {
 #[cfg(unix)]
 #[cargo_test]
 fn seeding_error_falls_back_to_building() {
-    // Tests a deviation; the testsuite's stock mode turns it off.
     if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
         return;
     }
     use std::os::unix::fs::PermissionsExt;

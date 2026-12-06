@@ -408,7 +408,10 @@ From [ROOTURL]/registry
         .run();
 
     // Should only document common once, no warnings.
+    // Fork: `cross-command-reuse` would reuse the build units instead of
+    // checking `common`; pin stock behaviour.
     p.cargo("doc")
+        .env("CARGO_FORK_DISABLE", "cross-command-reuse")
         .with_stderr_data(
             str![[r#"
 [CHECKING] common v1.0.0

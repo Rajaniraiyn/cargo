@@ -1,6 +1,6 @@
 //! See [`CompilationFiles`].
 
-use cargo_util::collections::HashMap;
+use cargo_util::collections::{HashMap, HashSet};
 use std::cell::OnceCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -136,6 +136,9 @@ pub struct CompilationFiles<'a, 'gctx> {
     /// The root targets requested by the user on the command line (does not
     /// include dependencies).
     roots: Vec<Unit>,
+    /// Fork `cross-command-reuse`: build units used in place of check units,
+    /// which are never uplifted.
+    no_uplift: HashSet<Unit>,
     ws: &'a Workspace<'gctx>,
     /// Metadata hash to use for each unit.
     metas: HashMap<Unit, Metadata>,
@@ -188,6 +191,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             target,
             export_dir: build_runner.bcx.build_config.export_dir.clone(),
             roots: build_runner.bcx.roots.clone(),
+            no_uplift: build_runner.substitutes.keys().cloned().collect(),
             metas,
             outputs,
         }
@@ -447,8 +451,9 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             return None;
         }
 
-        // Artifact dependencies are never uplifted.
-        if unit.artifact.is_true() {
+        // Artifact dependencies are never uplifted, nor are build units that
+        // stand in for check units (fork `cross-command-reuse`).
+        if unit.artifact.is_true() || self.no_uplift.contains(unit) {
             return None;
         }
 
