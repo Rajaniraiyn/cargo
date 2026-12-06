@@ -63,6 +63,7 @@ use crate::compiler::{BuildContext, CompileMode, Unit, UnitIndex, UnitInterner, 
 use crate::fork::Deviation;
 use crate::util::Unhashed;
 use crate::util::errors::CargoResult;
+use crate::util::log_message::LogMessage;
 use crate::workspace::profiles::UnitFor;
 
 use super::{custom_build, fingerprint, lto};
@@ -416,18 +417,114 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
     );
     bcx.roots = roots;
     bcx.unit_graph = graph;
+
+    // Reusing can still cost more than it saves: the check units that depend
+    // on reused units are other units than the ones that depend on check
+    // units, with their own incremental state. Say `clippy` ran before the
+    // first `build`: afterwards, clippy on the workspace members against the
+    // build units would start from scratch, while against the check units it
+    // is incremental. So reuse only if that compiles fewer units that were
+    // never built, then fewer units overall, than the original graph; on a
+    // tie, keep the original.
+    let reuse_is_cheaper = match cost(bcx) {
+        Ok((0, 0)) => true,
+        Ok(reuse) => {
+            let reused_roots = std::mem::replace(&mut bcx.roots, original_roots.clone());
+            let reused_graph = std::mem::replace(&mut bcx.unit_graph, original_graph.clone());
+            let original = cost(bcx);
+            bcx.roots = reused_roots;
+            bcx.unit_graph = reused_graph;
+            debug!("cross-command: (new, dirty) units {reuse:?} reusing, {original:?} not");
+            original.is_ok_and(|original| reuse < original)
+        }
+        Err(e) => {
+            debug!("cross-command: can't compare plans: {e:?}");
+            false
+        }
+    };
+    if !reuse_is_cheaper {
+        bcx.roots = original_roots;
+        bcx.unit_graph = original_graph;
+        return Ok(None);
+    }
+
     // Only the reused twins stand in for check units; those in the graph
     // already are ordinary units of this command.
-    let substitutes = chosen
+    let substitutes: HashMap<Unit, Unit> = chosen
         .into_iter()
         .filter(|(_, t)| !in_graph.contains(t))
         .map(|(u, t)| (t, u))
         .collect();
+    log_new_units(bcx, &substitutes);
     Ok(Some(Plan {
         substitutes,
         original_roots,
         original_graph,
     }))
+}
+
+/// Tells the build log (`cargo report`) about the twins, as `create_bcx` does
+/// for the units it made.
+fn log_new_units(bcx: &BuildContext<'_, '_>, substitutes: &HashMap<Unit, Unit>) {
+    let Some(logger) = bcx.logger else {
+        return;
+    };
+    let mut twins: Vec<&Unit> = substitutes.keys().collect();
+    twins.sort();
+    for twin in twins {
+        let dependencies = bcx.unit_graph[twin]
+            .iter()
+            .filter_map(|dep| bcx.unit_to_index.get(&dep.unit).copied())
+            .collect();
+        logger.log(LogMessage::UnitRegistered {
+            package_id: twin.pkg.package_id().to_spec(),
+            target: (&twin.target).into(),
+            mode: twin.mode,
+            platform: bcx.target_data.short_name(&twin.kind).to_owned(),
+            index: bcx.unit_to_index[twin],
+            features: twin
+                .features
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+            requested: bcx.roots.contains(twin),
+            dependencies,
+        });
+    }
+}
+
+/// A [`BuildRunner`] that only computes fingerprints (see [`probe`]).
+fn probe_runner<'a, 'gctx>(
+    bcx: &'a BuildContext<'a, 'gctx>,
+) -> CargoResult<BuildRunner<'a, 'gctx>> {
+    let mut runner = BuildRunner::new(bcx)?;
+    runner.fork_probe = true;
+    runner.lto = lto::generate(bcx)?;
+    runner.prepare_units()?;
+    Ok(runner)
+}
+
+/// What compiling `bcx` as it is would cost: how many of its check and doc
+/// units were never built, and how many are not fresh.
+fn cost(bcx: &BuildContext<'_, '_>) -> CargoResult<(usize, usize)> {
+    let mut runner = probe_runner(bcx)?;
+    custom_build::build_map(&mut runner)?;
+    let mut units: Vec<&Unit> = bcx
+        .unit_graph
+        .keys()
+        .filter(|u| u.mode.is_check() || u.mode.is_doc())
+        .collect();
+    units.sort();
+    let (mut new, mut dirty) = (0, 0);
+    for unit in units {
+        if !runner.files().fingerprint_file_path(unit, "").exists() {
+            new += 1;
+            dirty += 1;
+        } else if !fingerprint::is_up_to_date(&mut runner, unit)? {
+            dirty += 1;
+        }
+    }
+    Ok((new, dirty))
 }
 
 /// The twins that are fresh, along with every twin they depend on.
@@ -440,10 +537,7 @@ fn probe(
     in_graph: &HashSet<Unit>,
 ) -> CargoResult<HashSet<Unit>> {
     let twin_set: HashSet<&Unit> = twins.values().filter(|t| !in_graph.contains(*t)).collect();
-    let mut runner = BuildRunner::new(bcx)?;
-    runner.fork_probe = true;
-    runner.lto = lto::generate(bcx)?;
-    runner.prepare_units()?;
+    let mut runner = probe_runner(bcx)?;
     // A twin that was never built has no fingerprint; most commands that
     // don't follow a build stop here.
     let built: HashSet<&Unit> = twin_set

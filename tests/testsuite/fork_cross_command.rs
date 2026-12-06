@@ -456,3 +456,47 @@ fn check_after_build_shares_host_units() {
     let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "stock"));
     assert!(stderr.contains("rustc --crate-name pm "), "{stderr}");
 }
+
+#[cargo_test]
+fn build_analysis_log_knows_reused_units() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    p.cargo("check -Zbuild-analysis")
+        .env("CARGO_FORK_MODE", "default")
+        .env("CARGO_BUILD_ANALYSIS_ENABLED", "true")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .run();
+    // Every unit the log mentions was registered, so the report works.
+    p.cargo("report rebuilds -Zbuild-analysis")
+        .env("CARGO_FORK_MODE", "default")
+        .masquerade_as_nightly_cargo(&["build-analysis"])
+        .with_stderr_does_not_contain("[ERROR][..]")
+        .with_stderr_does_not_contain("[WARNING][..]")
+        .run();
+}
+
+#[cargo_test]
+fn check_before_build_keeps_its_units_after_build() {
+    // `check` ran before the first `build` (rust-analyzer usually does): after
+    // the build and an edit, checking against the existing check units is
+    // incremental, while checking against the build units would start from
+    // scratch. The cheaper plan, the original, is kept.
+    let p = workspace();
+    p.cargo("check").env("CARGO_FORK_MODE", "default").run();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    p.change_file(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", bar::bar() * dep::dep()); }",
+    );
+    let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "default"));
+    assert_eq!(rustc_calls(&stderr), 1, "{stderr}");
+    let foo = stderr
+        .lines()
+        .find(|l| l.contains("rustc --crate-name foo "))
+        .unwrap();
+    assert!(foo.contains(".rmeta"), "checked against check units: {foo}");
+    assert!(!foo.contains(".rlib"), "checked against check units: {foo}");
+    // Without an edit, both plans are free.
+    let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "default"));
+    assert_eq!(rustc_calls(&stderr), 0, "{stderr}");
+}
