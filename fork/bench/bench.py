@@ -42,7 +42,8 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = Path(os.environ.get("CARGO_BENCH_ROOT", Path.home() / ".cache" / "cargo-fork-bench"))
 EDIT_MARKER = "\n// cargo-fork-bench edit\n"
 LOCK_WAIT = "Blocking waiting for file lock"
-SCENARIOS = ["identity", "cold", "warm", "branch", "concurrent", "worktrees", "worktrees-parallel", "install"]
+SCENARIOS = ["identity", "paths", "cold", "warm", "branch", "concurrent", "worktrees", "worktrees-parallel",
+             "install"]
 EXE = ".exe" if sys.platform == "win32" else ""
 
 
@@ -258,6 +259,57 @@ def artifact_manifest(target: Path) -> dict[str, str]:
     return manifest
 
 
+def path_independence(a: Path, b: Path) -> dict:
+    """Compare the units two checkouts of one commit built (`paths` scenario).
+
+    A unit directory (`<profile>/build/<pkg>/<hash>`) present in both is
+    *portable* if none of its outputs names checkout `a` or its build dir;
+    those must be byte-identical in `b`. Units that name their checkout are
+    expected to differ (debuginfo of non-remapped units, `env!` paths).
+    Fingerprint files are skipped (they carry per-build generation nonces), as
+    are rustc's `.d` files and a build script's `root-output` (absolute
+    paths Cargo itself relocates).
+    """
+    needles = {str(a).encode(), str(a.resolve()).encode()}
+    ta, tb = a / "target", b / "target"
+
+    def units(t: Path) -> dict[str, Path]:
+        out = {}
+        for build in t.glob("*/build"):
+            for unit in build.glob("*/*"):
+                if unit.is_dir():
+                    out[unit.relative_to(t).as_posix()] = unit
+        return out
+
+    def files(unit: Path) -> dict[str, bytes]:
+        out = {}
+        for p in unit.rglob("*"):
+            rel = p.relative_to(unit)
+            if not p.is_file() or p.is_symlink() or rel.parts[0] not in ("out", "run"):
+                continue
+            if p.suffix == ".d" or p.name in ("root-output", ".lock"):
+                continue
+            out[rel.as_posix()] = p.read_bytes()
+        return out
+
+    ua, ub = units(ta), units(tb)
+    res = {"portable_identical": [], "portable_differ": [], "not_portable": [],
+           "only_a": sorted(ua.keys() - ub.keys()), "only_b": sorted(ub.keys() - ua.keys())}
+    for key in sorted(ua.keys() & ub.keys()):
+        fa, fb = files(ua[key]), files(ub[key])
+        out_dir_a = (ua[key] / "out").as_posix().encode()
+        out_dir_b = (ub[key] / "out").as_posix().encode()
+        names = any(n in data.replace(out_dir_a, b"") for data in fa.values() for n in needles)
+        if names:
+            res["not_portable"].append(key)
+            continue
+        # A build script's stdout names its own OUT_DIR (Cargo relocates it).
+        same = fa.keys() == fb.keys() and all(
+            fa[k].replace(out_dir_a, b"OUT_DIR") == fb[k].replace(out_dir_b, b"OUT_DIR") for k in fa)
+        res["portable_identical" if same else "portable_differ"].append(key)
+    return res
+
+
 def rmtree(path: Path):
     def make_writable(func, p, _):
         os.chmod(p, stat.S_IWRITE)  # git marks pack files read-only on Windows
@@ -469,6 +521,39 @@ class Bench:
         path = self.root / "results" / f"{self.run_id}-{self.project.name}-{self.variant}-manifest.json"
         path.write_text(json.dumps(manifest, indent=1))
         rmtree(d)  # the next variant needs this exact path
+
+    def run_paths(self):
+        """Build one commit at two paths of different lengths and compare the units.
+
+        The second build has seeding off, so it compiles everything itself.
+        Every unit the fork calls portable (names neither checkout) must be
+        byte-identical; see `path_independence`.
+        """
+        d = self.scenario_dir("paths")
+        home = self.warm_home()
+        a = self.checkout(d / "a")
+        b = self.checkout(d / "a-checkout-at-a-longer-path" / "b")
+        self.prefetch(a, home)
+        args = ["build", "--config", "build.incremental=false"]
+        self.step("paths", "build at path a", [self.cargo_cmd("paths", "build-a", args, a)], home)
+        self.step("paths", "build at path b", [self.cargo_cmd(
+            "paths", "build-b", [*args, "--config", 'fork.disable=["shared-store"]'], b)], home)
+        res = path_independence(a, b)
+        summary = {k: len(v) for k, v in res.items()}
+        rec = {"type": "paths", "project": self.project.name, "variant": self.variant, "os": sys.platform,
+               "repeat": self.repeat_index, **summary, "portable_differ_units": res["portable_differ"],
+               "not_portable_units": res["not_portable"], "only_a_units": res["only_a"]}
+        self.out.write(json.dumps(rec) + "\n")
+        self.out.flush()
+        verdict = "FAILED" if res["portable_differ"] else "ok"
+        print(f"  {'paths':<18} {'path independence':<26} {verdict}: "
+              f"{summary['portable_identical']} portable units identical, "
+              f"{summary['portable_differ']} portable but different, "
+              f"{summary['not_portable']} name their checkout, "
+              f"{summary['only_a']} only at a (path-dependent hash)", file=sys.stderr)
+        for k in res["portable_differ"][:20]:
+            print(f"    portable but different: {k}", file=sys.stderr)
+        self.cleanup(d)
 
     def run_branch(self):
         d = self.scenario_dir("branch")
