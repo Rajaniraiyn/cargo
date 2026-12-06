@@ -714,7 +714,7 @@ def cmd_run(args):
     projects = load_projects()
     root = args.root.resolve()
     toolchain_bin = find_toolchain_bin(args.toolchain_bin)
-    variants = {"stock": toolchain_bin / f"cargo{EXE}"}
+    variants = {} if args.no_stock else {"stock": toolchain_bin / f"cargo{EXE}"}
     for v in args.cargo:
         label, _, path = v.partition("=")
         variants[label] = Path(path).resolve()
@@ -848,6 +848,8 @@ def main():
     run.add_argument("--repeat", type=int, default=1)
     run.add_argument("--worktrees", type=int, default=4, help="worktree count for the worktree scenarios")
     run.add_argument("--jobs", type=int, help="CARGO_BUILD_JOBS (default: cargo's)")
+    run.add_argument("--no-stock", action="store_true",
+                     help="don't run the toolchain's cargo (compare --cargo variants only)")
     run.add_argument("--keep", action="store_true", help="keep checkouts and targets after each scenario")
     run.add_argument("--min-free-gb", type=float, default=8.0, help="stop before a step when free space is lower")
     run.set_defaults(func=cmd_run)
