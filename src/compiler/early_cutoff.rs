@@ -19,7 +19,10 @@
 //! - every file rustc reads from a dependency (the `.rmeta`, or the `rlib` or
 //!   proc-macro dylib, exactly the paths `--extern` names; a build script's
 //!   `output`) has the same BLAKE3 digest as when the unit was last compiled,
-//!   recorded next to its fingerprint in [`RECORD`], and
+//!   recorded next to its fingerprint in [`RECORD`],
+//! - the unit's outputs are the ones the compilation that wrote the record
+//!   left (same size, mtime and file identity), so the record describes
+//!   them, and
 //! - the unit's own inputs (dep-info files and env vars, `rerun-if` items)
 //!   are still fresh, checked again now that build scripts have run.
 //!
@@ -74,7 +77,7 @@ use crate::util::errors::CargoResult;
 pub const RECORD: &str = "fork-dep-digests";
 
 /// First line of [`RECORD`]; bump when the format or what it covers changes.
-const RECORD_VERSION: &str = "early-cutoff v1";
+const RECORD_VERSION: &str = "early-cutoff v2";
 
 /// Digests of build outputs, computed at most once per file per build.
 ///
@@ -123,6 +126,14 @@ struct Input {
 /// What `early-cutoff` needs to know about one dirty unit.
 pub struct Plan {
     inputs: Vec<Input>,
+    /// The unit's own outputs. The record ends with their size, mtime and
+    /// identity as the compilation that wrote it left them: if anything else
+    /// rewrote them since (an older or stock Cargo, this Cargo with the
+    /// deviation off, a build of the same unit in another process), the
+    /// record no longer describes them and the unit isn't cut off. Without
+    /// this, a dependency changing A -> B (unit recompiled against B without
+    /// updating the record) -> A would match the record of A.
+    outputs: Vec<PathBuf>,
     record: PathBuf,
     cache: Arc<DigestCache>,
 }
@@ -198,8 +209,14 @@ pub fn plan(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Opti
             .collect::<Vec<_>>()
             .join("/");
     }
+    let outputs = build_runner
+        .outputs(unit)?
+        .iter()
+        .map(|o| o.path.clone())
+        .collect();
     Ok(Some(Plan {
         inputs,
+        outputs,
         record: build_runner.files().fingerprint_dir(unit).join(RECORD),
         cache,
     }))
@@ -277,6 +294,19 @@ impl Plan {
         Some(out)
     }
 
+    /// The part of [`RECORD`] that names the unit's own outputs as they are
+    /// now (see [`Plan::outputs`]). Missing outputs are listed as such.
+    fn outputs_record(&self) -> String {
+        let mut out = String::new();
+        for (i, path) in self.outputs.iter().enumerate() {
+            match fs::metadata(path) {
+                Ok(meta) => writeln!(out, "output {i} {}", output_stamp(&meta)).unwrap(),
+                Err(_) => writeln!(out, "output {i} missing").unwrap(),
+            }
+        }
+        out
+    }
+
     /// Wraps the work that builds the unit so that, once it succeeds, the
     /// digests of what it was compiled against are recorded.
     ///
@@ -285,12 +315,14 @@ impl Plan {
     /// while planning (see [`fingerprint::prepare_target`]).
     pub fn wrap_build(&self, before: Option<Work>, build: Work, lean: bool) -> Work {
         let inputs = self.inputs.clone();
+        let outputs = self.outputs.clone();
         let cache = Arc::clone(&self.cache);
         let record = self.record.clone();
         Work::new(move |state| {
             // The dependencies are finished: these are the files rustc reads.
             let plan = Plan {
                 inputs,
+                outputs,
                 record,
                 cache,
             };
@@ -303,7 +335,8 @@ impl Plan {
                 let _ = fs::remove_file(&plan.record);
             }
             build.call(state)?;
-            if let Some(current) = current {
+            if let Some(mut current) = current {
+                current.push_str(&plan.outputs_record());
                 // Only an optimization: failing to record is not an error.
                 if let Err(e) =
                     fingerprint::write_maybe_lean(&plan.record, current.as_bytes(), lean)
@@ -320,7 +353,10 @@ impl Plan {
     pub fn probe(self) -> Box<dyn FnOnce(&mut BuildRunner<'_, '_>, &Unit) -> bool + Send> {
         Box::new(move |build_runner, unit| {
             let unchanged = match (fs::read_to_string(&self.record), self.current_record()) {
-                (Ok(recorded), Some(current)) => recorded == current,
+                (Ok(recorded), Some(mut current)) => {
+                    current.push_str(&self.outputs_record());
+                    recorded == current
+                }
                 _ => false,
             };
             if !unchanged {
@@ -342,6 +378,29 @@ impl Plan {
             }
         })
     }
+}
+
+/// Size, mtime and file identity of one of a unit's outputs. rustc writes
+/// each output anew (to a temporary file it renames into place), so any
+/// rebuild changes the identity, the mtime or both. Hard-linking (uplifts,
+/// `shared-store`) changes neither. The change time is left out because it
+/// does change when a hard link is added.
+fn output_stamp(meta: &fs::Metadata) -> String {
+    let mtime = filetime::FileTime::from_last_modification_time(meta);
+    let stamp = format!(
+        "{} {}.{:09}",
+        meta.len(),
+        mtime.unix_seconds(),
+        mtime.nanoseconds()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{stamp} {} {}", meta.dev(), meta.ino())
+    }
+    // Untested: without a stable file id in std, size and mtime alone.
+    #[cfg(not(unix))]
+    stamp
 }
 
 /// Work done instead of compiling a unit that was cut off, after it has

@@ -1473,6 +1473,8 @@ fn rerun_if_changes() {
         .run();
 
     p.cargo("build -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .env("FOO", "1")
         .env("BAR", "1")
         .with_stderr_data(str![[r#"

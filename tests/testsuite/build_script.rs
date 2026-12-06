@@ -2335,6 +2335,8 @@ fn only_rerun_build_script() {
     p.root().move_into_the_past();
 
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.5.0 ([ROOT]/foo): the precalculated components changed
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
@@ -2894,6 +2896,8 @@ fn out_dir_is_preserved() {
         "#,
     );
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`build.rs`[..]
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
@@ -4540,6 +4544,8 @@ fn rebuild_only_on_explicit_paths() {
     // files don't exist, so should always rerun if they don't exist
     println!("run without");
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`foo` is missing
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
@@ -4599,6 +4605,8 @@ fn rebuild_only_on_explicit_paths() {
     println!("run foo change");
     p.change_file("foo", "// modified");
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`foo`[..]
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
@@ -4613,6 +4621,8 @@ fn rebuild_only_on_explicit_paths() {
     println!("run bar delete");
     fs::remove_file(p.root().join("bar")).unwrap();
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.5.0 ([ROOT]/foo): [..]`bar` is missing
 [COMPILING] foo v0.5.0 ([ROOT]/foo)
@@ -6324,7 +6334,11 @@ fn rerun_if_directory() {
         .build();
 
     let dirty = |expected| {
-        p.cargo("check -v").with_stderr_data(expected).run();
+        p.cargo("check -v")
+            // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+            .env("CARGO_FORK_DISABLE", "early-cutoff")
+            .with_stderr_data(expected)
+            .run();
     };
 
     let fresh = || {

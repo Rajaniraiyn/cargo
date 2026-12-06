@@ -662,10 +662,9 @@ fn bust_patched_dep() {
 
     p.change_file("reg1new/src/lib.rs", "// modified");
 
-    // Fork `early-cutoff`: `registry2` uses nothing from `registry1`, so its
-    // metadata doesn't refer to it and is the same after the rebuild; `foo`
-    // isn't recompiled.
     p.cargo("build -v")
+        // Fork: `registry2` doesn't use `registry1`; `early-cutoff` would skip `foo`.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .env("CARGO_BUILD_FINGERPRINT", "content")
         .with_stderr_data(str![[r#"
 [DIRTY] registry1 v0.1.0 ([ROOT]/foo/reg1new): file size changed (0 != 11) for `reg1new/src/lib.rs`
@@ -674,7 +673,9 @@ fn bust_patched_dep() {
 [DIRTY] registry2 v0.1.0: the dependency `registry1` was rebuilt
 [COMPILING] registry2 v0.1.0
 [RUNNING] `rustc --crate-name registry2 [..]
-[FRESH] foo v0.0.1 ([ROOT]/foo)
+[DIRTY] foo v0.0.1 ([ROOT]/foo): the dependency `registry2` was rebuilt
+[COMPILING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]
 [FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
@@ -1438,15 +1439,17 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
     p.change_file("touch-me", "oops");
 
     // Fork: `rerun-if-changed` is compared by content too.
-    // The first one is expected to rerun build script. Its output is the
-    // same, so (fork `early-cutoff`) the library isn't recompiled.
+    // The first one is expected to rerun build script
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .env("CARGO_BUILD_FINGERPRINT", "content")
         .env("CARGO_INCREMENTAL", "1")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.0.1 ([ROOT]/foo): file size changed (0 != 4) for `touch-me`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
+[RUNNING] `rustc --crate-name foo [..]`
 [FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])

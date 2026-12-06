@@ -8,7 +8,7 @@
 //! rebuilt is rebuilt, in both modes.
 
 use crate::prelude::*;
-use cargo_test_support::{Project, fork_stock_mode, project, str};
+use cargo_test_support::{Project, basic_manifest, fork_stock_mode, project, str};
 
 /// `top` -> `mid` -> `leaf`, all libraries. With `build_rs_output`, `leaf`
 /// has a build script that prints it and reruns when `EC_FLAVOR` changes.
@@ -412,6 +412,200 @@ fn binary_above_cut_off_units_is_fresh_next_time() {
         .env("EC_FLAVOR", "b")
         .with_stdout_data(str![[r#"
 43
+
+"#]])
+        .run();
+}
+
+/// The `.rmeta` of `leaf` in a release build.
+fn leaf_rmeta(p: &Project) -> Vec<u8> {
+    let path = walkdir::WalkDir::new(p.build_dir().join("release"))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .map(|e| e.into_path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("libleaf-") && n.ends_with(".rmeta"))
+        })
+        .expect("leaf's rmeta");
+    std::fs::read(path).unwrap()
+}
+
+#[cargo_test]
+fn record_left_by_a_build_without_the_deviation_is_not_trusted() {
+    // `leaf` changes A -> B -> A. The build of B runs with the deviation off
+    // (as stock or an older Cargo would), so `mid` is recompiled against B
+    // without its record being updated; the record still describes A. When
+    // `leaf` is back to A, `mid` must not be cut off: it was compiled against
+    // B (the stale rlib would also fail to link: E0460). Content freshness is
+    // off: with it, going back to A restores A's stashed outputs instead.
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "top"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                mid = { path = "mid" }
+            "#,
+        )
+        .file("src/main.rs", "fn main() { println!(\"{}\", mid::mid()); }")
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                leaf = { path = "../leaf" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn mid() -> u32 { leaf::LEAF * 2 }")
+        .file("leaf/Cargo.toml", &basic_manifest("leaf", "0.1.0"))
+        .file("leaf/src/lib.rs", "pub const LEAF: u32 = 1;")
+        .build();
+    p.cargo("run --release")
+        .env("CARGO_FORK_DISABLE", "content-freshness")
+        .with_stdout_data("2\n")
+        .run();
+    let a = leaf_rmeta(&p);
+
+    p.change_file("leaf/src/lib.rs", "pub const LEAF: u32 = 2;");
+    p.cargo("run --release")
+        .env("CARGO_FORK_DISABLE", "content-freshness,early-cutoff")
+        .with_stdout_data("4\n")
+        .run();
+
+    p.change_file("leaf/src/lib.rs", "pub const LEAF: u32 = 1;");
+    p.cargo("run --release")
+        .env("CARGO_FORK_DISABLE", "content-freshness")
+        .with_stderr_data(str![[r#"
+[COMPILING] leaf v0.1.0 ([ROOT]/foo/leaf)
+[COMPILING] mid v0.1.0 ([ROOT]/foo/mid)
+[COMPILING] top v0.1.0 ([ROOT]/foo)
+[FINISHED] `release` profile [optimized] target(s) in [ELAPSED]s
+[RUNNING] `target/release/top[EXE]`
+
+"#]])
+        .with_stdout_data("2\n")
+        .run();
+    // What makes this a test of the record: `leaf` is back to the bytes the
+    // record of `mid` names.
+    assert!(leaf_rmeta(&p) == a, "leaf's rmeta isn't deterministic");
+}
+
+#[cargo_test]
+fn rebuilt_dependency_a_crate_does_not_use_cuts_off_its_users() {
+    // `mid` declares `leaf` but never refers to it, so its metadata doesn't
+    // mention `leaf`: `mid` is recompiled (stock Cargo can't know) into the
+    // same `.rmeta`, and `top` is cut off.
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "top"
+                version = "0.1.0"
+                edition = "2015"
+
+                [dependencies]
+                mid = { path = "mid" }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "extern crate mid; pub fn top() -> u32 { mid::mid() }",
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2015"
+
+                [dependencies]
+                leaf = { path = "../leaf" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn mid() -> u32 { 1 }")
+        .file("leaf/Cargo.toml", &basic_manifest("leaf", "0.1.0"))
+        .file("leaf/src/lib.rs", "pub fn leaf() {}")
+        .build();
+    p.cargo("check").run();
+    p.change_file("leaf/src/lib.rs", "pub fn leaf() { println!(); }");
+    let expected = if fork_stock_mode() {
+        str![[r#"
+[CHECKING] leaf v0.1.0 ([ROOT]/foo/leaf)
+[CHECKING] mid v0.1.0 ([ROOT]/foo/mid)
+[CHECKING] top v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+    } else {
+        str![[r#"
+[CHECKING] leaf v0.1.0 ([ROOT]/foo/leaf)
+[CHECKING] mid v0.1.0 ([ROOT]/foo/mid)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+    };
+    p.cargo("check").with_stderr_data(expected).run();
+    p.cargo("check")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn old_style_build_script_rerun_cuts_off_its_own_check() {
+    // A build script without `rerun-if` reruns when any file of its package
+    // changes; if it prints the same, the package's own `check` unit (whose
+    // sources didn't change) isn't run again.
+    let p = project()
+        .file("src/lib.rs", "pub fn f() {}")
+        .file(
+            "build.rs",
+            "fn main() { println!(\"cargo::rustc-cfg=from_script\"); }",
+        )
+        .build();
+    p.cargo("check").run();
+    p.change_file("notes.txt", "unrelated");
+    let expected = if fork_stock_mode() {
+        str![[r#"
+[DIRTY] foo v0.0.1 ([ROOT]/foo): the precalculated components changed
+[COMPILING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+    } else {
+        str![[r#"
+[DIRTY] foo v0.0.1 ([ROOT]/foo): the precalculated components changed
+[COMPILING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+    };
+    p.cargo("check -v").with_stderr_data(expected).run();
+    p.change_file("src/lib.rs", "pub fn f() {} pub fn g() {}");
+    p.cargo("check -v")
+        .with_stderr_data(str![[r#"
+[DIRTY] foo v0.0.1 ([ROOT]/foo): [..]
+[COMPILING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();

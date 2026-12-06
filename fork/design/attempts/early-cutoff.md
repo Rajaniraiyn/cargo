@@ -104,6 +104,19 @@ Status: adopted (default tier)
   their dylib's bytes: a changed macro always rebuilds its users. The record
   names files relative to the build dir (absolute paths made `shared-store`
   refuse to seed the unit, caught by `fork_portable_paths`).
+- **Record bound to the outputs (found in review):** the record ends with the
+  size, mtime and file identity of the unit's own outputs, and the probe
+  requires them unchanged. Without that, a unit rebuilt by something that
+  doesn't update the record (the deviation off, stock mode, an older or
+  upstream Cargo) kept a record describing its previous dependencies, and a
+  dependency going A -> B -> A cut off a unit compiled against B
+  (`record_left_by_a_build_without_the_deviation_is_not_trusted`).
+- **Upstream tests:** 15 upstream tests expect a rustc run that is now cut off
+  (identical build-script reruns, dependencies a crate doesn't use) or list
+  build-dir files. Each affected step opts out with
+  `CARGO_FORK_DISABLE=early-cutoff` and a `// Fork:` comment; the record file
+  is ignored in build-dir listings; the hidden behaviour is covered in
+  `fork_early_cutoff`.
 - **What it cuts off (measured in tests):**
   - a build script that reruns with identical output (`rerun-if-env-changed`
     flips, `rerun-if-changed` on a non-source file, old-style scripts that

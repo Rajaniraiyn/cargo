@@ -394,6 +394,9 @@ fn build_dir_ignored_path_patterns() -> Vec<String> {
         // file was already older than its racy window (2s) when it was hashed,
         // which depends on how slow the machine is.
         "[..]/.fork-stat-cache",
+        // Fork (`early-cutoff`): digests of a unit's dependency outputs, next to
+        // its fingerprint.
+        "[..]/fork-dep-digests",
     ]
     .into_iter()
     .map(ToString::to_string)
