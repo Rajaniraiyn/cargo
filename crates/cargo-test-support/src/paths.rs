@@ -390,8 +390,9 @@ fn build_dir_ignored_path_patterns() -> Vec<String> {
         "[..].dSYM/[..]",
         // Ignore Windows debug symbols files (.pdb)
         "[..].pdb",
-        // This fork's stat cache (`content-freshness`). It is only written
-        // when some file was old enough to cache, which depends on timing.
+        // Fork (`content-freshness`): the stat cache is written only when a source
+        // file was already older than its racy window (2s) when it was hashed,
+        // which depends on how slow the machine is.
         "[..]/.fork-stat-cache",
     ]
     .into_iter()
