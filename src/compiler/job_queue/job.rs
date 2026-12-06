@@ -4,6 +4,8 @@ use std::fmt;
 use std::mem;
 
 use super::JobState;
+use crate::compiler::Unit;
+use crate::compiler::build_runner::BuildRunner;
 use crate::compiler::fingerprint::DirtyReason;
 use crate::util::CargoResult;
 
@@ -12,6 +14,15 @@ use crate::util::CargoResult;
 pub struct Job {
     work: Work,
     fresh: Freshness,
+    /// Fork `early-cutoff`: a check run just before a dirty job starts, and
+    /// what the job does instead if the check says it needn't be rebuilt.
+    cutoff: Option<Cutoff>,
+}
+
+/// See [`Job::set_cutoff`].
+struct Cutoff {
+    probe: Box<dyn FnOnce(&mut BuildRunner<'_, '_>, &Unit) -> bool + Send>,
+    fresh: Work,
 }
 
 /// The basic unit of work.
@@ -56,6 +67,7 @@ impl Job {
         Job {
             work: Work::noop(),
             fresh: Freshness::Fresh,
+            cutoff: None,
         }
     }
 
@@ -64,6 +76,7 @@ impl Job {
         Job {
             work,
             fresh: Freshness::Dirty(dirty_reason),
+            cutoff: None,
         }
     }
 
@@ -90,6 +103,27 @@ impl Job {
     pub fn map_work(&mut self, f: impl FnOnce(Work) -> Work) {
         let prev = mem::replace(&mut self.work, Work::noop());
         self.work = f(prev);
+    }
+
+    /// Fork `early-cutoff`: just before this dirty job starts (its
+    /// dependencies have finished), `probe` decides whether it still needs to
+    /// run. If not, the job becomes fresh and does `fresh` instead.
+    pub fn set_cutoff(
+        &mut self,
+        probe: Box<dyn FnOnce(&mut BuildRunner<'_, '_>, &Unit) -> bool + Send>,
+        fresh: Work,
+    ) {
+        self.cutoff = Some(Cutoff { probe, fresh });
+    }
+
+    /// Runs the probe set by [`Job::set_cutoff`], if any.
+    pub fn resolve_cutoff(&mut self, build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {
+        if let Some(Cutoff { probe, fresh }) = self.cutoff.take()
+            && probe(build_runner, unit)
+        {
+            self.work = fresh;
+            self.fresh = Freshness::Fresh;
+        }
     }
 
     /// Chains the given work by putting it after of our own unit of work.

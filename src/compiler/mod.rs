@@ -37,6 +37,7 @@ mod compile_kind;
 mod crate_type;
 pub(crate) mod cross_command;
 mod custom_build;
+pub(crate) mod early_cutoff;
 pub(crate) mod fingerprint;
 pub mod future_incompat;
 pub(crate) mod job_queue;
@@ -245,6 +246,9 @@ fn compile<'gctx>(
         // builds it first (fork `locking` deviation).
         let mut reuse = None;
         let mut script_output = None;
+        // Fork `early-cutoff`: the check run before the job starts, and the
+        // work it does instead if the unit needn't be compiled.
+        let mut cutoff = None;
         let mut job = if unit.mode.is_run_custom_build() {
             let (job, fresh, output) = custom_build::prepare(build_runner, unit)?;
             reuse = Some(fresh);
@@ -289,6 +293,48 @@ fn compile<'gctx>(
                 work.then(link_targets(build_runner, unit, true)?)
             });
 
+            // Fork `early-cutoff`: record what the unit is compiled against,
+            // and if only a dependency made it dirty, check once that
+            // dependency is done whether it needs compiling at all.
+            if let job_queue::Freshness::Dirty(reason) = job.freshness().clone()
+                && let Some(plan) = early_cutoff::plan(build_runner, unit)?
+            {
+                let candidate = early_cutoff::is_candidate(&reason);
+                let single_flight =
+                    build_runner.unit_locks.is_some() && unit_locks::is_single_flight(unit);
+                // What `fingerprint::prepare_target` does while planning for
+                // other dirty units; with per-unit locks, the job does it.
+                let before = (candidate && !single_flight).then(|| {
+                    let stash = fingerprint::GenerationStash::for_unit(build_runner, unit);
+                    let fingerprint_file = build_runner.files().fingerprint_file_path(unit, "");
+                    Work::new(move |_| {
+                        if let Some(stash) = &stash {
+                            stash.run();
+                        }
+                        if fingerprint_file.exists() {
+                            paths::write(&fingerprint_file, b"")?;
+                        }
+                        Ok(())
+                    })
+                });
+                let lean = build_runner.lean_writes;
+                job.map_work(|build| plan.wrap_build(before, build, lean));
+                if candidate {
+                    let output_options = OutputOptions::for_fresh(build_runner, unit);
+                    let manifest = ManifestErrorContext::new(build_runner, unit);
+                    let fresh = replay_output_cache(
+                        unit.pkg.package_id(),
+                        manifest,
+                        &unit.target,
+                        build_runner.files().message_cache_path(unit),
+                        output_options,
+                    )
+                    .then(link_targets(build_runner, unit, true)?)
+                    .then(early_cutoff::finish_cutoff(build_runner, unit));
+                    cutoff = Some((plan.probe(), fresh));
+                }
+            }
+
             job
         };
 
@@ -301,6 +347,15 @@ fn compile<'gctx>(
         {
             let path = build_runner.files().build_unit_lock(unit);
             let stamp = locks.record_dirty(&path)?;
+            if let Some((probe, fresh)) = cutoff.take() {
+                cutoff = Some(early_cutoff::with_claim(
+                    Arc::clone(&locks),
+                    path.clone(),
+                    stamp.clone(),
+                    probe,
+                    fresh,
+                ));
+            }
             let reusable = fingerprint::built_as_planned(build_runner, unit, script_output)?;
             // What `fingerprint::prepare_target` does for stock Cargo while
             // planning, done here once the unit is ours alone.
@@ -318,6 +373,10 @@ fn compile<'gctx>(
                 });
                 locks.wrap(path, stamp, reusable, build, reuse)
             });
+        }
+
+        if let Some((probe, fresh)) = cutoff {
+            job.set_cutoff(probe, fresh);
         }
 
         if upstream_fine_grain && job.freshness().is_dirty() {
@@ -397,7 +456,10 @@ fn rustc(
     let rustc_dep_info_loc = root.join(dep_info_name);
     let dep_info_loc = fingerprint::dep_info_loc(build_runner, unit);
 
-    let mut output_options = OutputOptions::for_dirty(build_runner, unit);
+    // Fork `early-cutoff`: a dirty unit may still be cut off and replay its
+    // cached messages, so the compilation removes them when it starts.
+    let defer_cache_removal = build_runner.early_cutoff.is_some();
+    let mut output_options = OutputOptions::for_dirty(build_runner, unit, defer_cache_removal);
     let package_id = unit.pkg.package_id();
     let target = Target::clone(&unit.target);
     let mode = unit.mode;
@@ -491,6 +553,9 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
+        if defer_cache_removal && let Some((path, _)) = &output_options.cache_cell {
+            drop(fs::remove_file(path));
+        }
         state.running(&rustc);
         let timestamp = fingerprint::set_invocation_time(&timestamp_file, generation)?;
         if let Some(sbom) = sbom {
@@ -1144,7 +1209,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
     let capture_rusage = build_runner.bcx.capture_rusage();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
 
-    let mut output_options = OutputOptions::for_dirty(build_runner, unit);
+    let mut output_options = OutputOptions::for_dirty(build_runner, unit, false);
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let scrape_outputs = if should_include_scrape_units(build_runner.bcx, unit) {
         Some(
@@ -2115,10 +2180,17 @@ struct OutputOptions {
 }
 
 impl OutputOptions {
-    fn for_dirty(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {
+    /// With `keep_cache`, the old cache is left for the caller to remove.
+    fn for_dirty(
+        build_runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        keep_cache: bool,
+    ) -> OutputOptions {
         let path = build_runner.files().message_cache_path(unit);
         // Remove old cache, ignore ENOENT, which is the common case.
-        drop(fs::remove_file(&path));
+        if !keep_cache {
+            drop(fs::remove_file(&path));
+        }
         let cache_cell = Some((path, OnceCell::new()));
 
         let show_diagnostics = true;

@@ -429,6 +429,7 @@ use super::UnitIndex;
 use super::Work;
 use super::custom_build::BuildDeps;
 
+pub use self::content::FileStat;
 pub use self::content::StatCache;
 pub use self::content::set_invocation_time;
 pub use self::dep_info::Checksum;
@@ -561,8 +562,14 @@ pub fn prepare_target(
     // shared while planning), so the job does both once it holds the unit
     // exclusively (see `compiler::compile` and [`GenerationStash`]).
     observe_inputs(build_runner, unit, &fingerprint)?;
-    let truncated_by_job =
-        build_runner.unit_locks.is_some() && crate::compiler::unit_locks::is_single_flight(unit);
+    // Fork `early-cutoff`: a unit that may turn out not to need rebuilding
+    // keeps its outputs and fingerprint until its job decides (see
+    // `compiler::early_cutoff`).
+    let cutoff_candidate = super::early_cutoff::is_candidate(&dirty_reason)
+        && super::early_cutoff::plan(build_runner, unit)?.is_some();
+    let truncated_by_job = cutoff_candidate
+        || (build_runner.unit_locks.is_some()
+            && crate::compiler::unit_locks::is_single_flight(unit));
     if !truncated_by_job && let Some(stash) = GenerationStash::new(build_runner, unit, &fingerprint)
     {
         stash.run();
@@ -1909,6 +1916,68 @@ pub fn is_up_to_date(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Car
         _compare_old_fingerprint(&loc, &fingerprint),
         Ok(FingerprintComparison::Fresh)
     ))
+}
+
+/// Fork `early-cutoff`: whether the unit's own inputs (what its `local`
+/// fingerprint covers: dep-info files and env vars, `rerun-if` items) are
+/// fresh, and its outputs exist. Planning stops at the first stale
+/// dependency without looking at these, and by now build scripts the unit
+/// depends on may have rewritten files it reads, so nothing cached from
+/// planning is reused except the content stat cache, which is keyed by stat.
+pub fn own_inputs_fresh(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<bool> {
+    let Some(fingerprint) = build_runner.fingerprints.get(unit).cloned() else {
+        return Ok(false);
+    };
+    if fingerprint.outputs.is_empty() || fingerprint.outputs.iter().any(|o| !o.exists()) {
+        return Ok(false);
+    }
+    let build_root = build_root(build_runner);
+    let ws_root = build_runner.bcx.ws.root();
+    let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
+    let stat_cache = content_stat_cache(build_runner, unit);
+    let mut mtime_cache = HashMap::default();
+    let mut checksum_cache = HashMap::default();
+    for local in fingerprint.local.lock().unwrap().iter() {
+        if let Some(item) = local.find_stale_item(
+            &mut mtime_cache,
+            &mut checksum_cache,
+            stat_cache.as_deref(),
+            &unit.pkg,
+            &build_root,
+            ws_root,
+            cargo_exe,
+            build_runner.bcx.gctx,
+        )? {
+            item.log();
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Fork `early-cutoff`: what a unit that was cut off records instead of
+/// being built. Its fingerprint, with the current generation of each
+/// dependency, and its invocation timestamp moved to now, so that it is
+/// newer than the dependencies that were rebuilt. The timestamp keeps its
+/// generation nonce: the unit's outputs are the ones its dependents were
+/// built against.
+pub fn cutoff_bookkeeping(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> impl FnOnce() -> CargoResult<()> + Send + 'static {
+    let fingerprint = Arc::clone(&build_runner.fingerprints[unit]);
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let timestamp = build_runner.files().timestamp_file(unit);
+    let lean = build_runner.lean_writes;
+    move || {
+        write_fingerprint(&loc, &fingerprint, lean)?;
+        // Rewritten rather than given `FileTime::now()`: the kernel stamps
+        // files from a coarser clock, so an explicit "now" can be later than
+        // the timestamp of a dependent that starts right after.
+        let contents = paths::read_bytes(&timestamp)?;
+        paths::write(&timestamp, contents)?;
+        Ok(())
+    }
 }
 
 /// Moving a unit's current generation aside before it is rebuilt (fork

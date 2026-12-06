@@ -43,7 +43,9 @@ DEFAULT_ROOT = Path(os.environ.get("CARGO_BENCH_ROOT", Path.home() / ".cache" / 
 EDIT_MARKER = "\n// cargo-fork-bench edit\n"
 LOCK_WAIT = "Blocking waiting for file lock"
 SCENARIOS = ["identity", "paths", "cold", "warm", "branch", "concurrent", "cross-command", "worktrees",
-             "worktrees-parallel", "install", "objcache"]
+             "worktrees-parallel", "install", "objcache", "edit-patterns"]
+# Status lines of a package being compiled (cut-off and fresh units print none).
+COMPILED = re.compile(r"^\s*(Compiling|Checking) ", re.M)
 EXE = ".exe" if sys.platform == "win32" else ""
 
 
@@ -184,7 +186,7 @@ def exec_step(spec: dict) -> dict:
     for i, (cmd, p, _) in enumerate(procs):
         out = Path(cmd["log"]).read_text(errors="replace")
         cmds.append({"label": cmd["label"], "exit": p.returncode, "wall_s": round(ends[i], 3),
-                     "lock_waits": out.count(LOCK_WAIT)})
+                     "lock_waits": out.count(LOCK_WAIT), "compiled": len(COMPILED.findall(out))})
     rounded = {k: round(v, 3) if isinstance(v, float) else v for k, v in usage.items()}
     return {"wall_s": round(wall, 3), **rounded, "write_scope": acct.write_scope, "cmds": cmds}
 
@@ -620,6 +622,37 @@ class Bench:
         self.step(sc, "check after that build", cmd("edit2-check2", "check"), home, [tgt])
         self.cleanup(d)
 
+    def run_edit_patterns(self):
+        """Realistic single edits to a crate most of the workspace depends on.
+
+        For each pattern: check, then build, with the edit (each pattern starts
+        from a checked and built base, unmeasured). `compiled` in the records counts the packages
+        Cargo compiled, which is what `early-cutoff` reduces.
+        """
+        d = self.scenario_dir("edit-patterns")
+        home = self.warm_home()
+        src = self.checkout(d / "src")
+        self.prefetch(src, home)
+        sc = "edit-patterns"
+        core = src / self.project.core
+        original = core.read_text()
+        cmd = lambda label, *args: [self.cargo_cmd(sc, label, list(args), src)]
+        for i, (name, setup, edit) in enumerate(EDIT_PATTERNS):
+            base = original + setup
+            core.write_text(base)
+            # `check` first, so that `cross-command-reuse` (check after build
+            # uses the build units) doesn't hide what `check` compiles.
+            for command in ("check", "build"):
+                sh(self.cargo, command, cwd=src, env=self.env(home))
+            edited = edit(base)
+            assert edited != base, name
+            core.write_text(edited)
+            for command in ("check", "build"):
+                self.step(sc, f"{name}: {command}", cmd(f"p{i}-{command}", command), home)
+            core.write_text(base)
+        core.write_text(original)
+        self.cleanup(d)
+
     def run_identity(self):
         """Build without incremental (whose output is not reproducible) and hash every artifact.
 
@@ -782,6 +815,30 @@ class Bench:
         self.cleanup(d)
 
 
+# `edit-patterns`: edits to the project's `core` file, as (name, setup, edit).
+# `setup` is appended before the baseline build (so the edited item exists);
+# `edit` maps the file's text to the edited text. Items are appended at the
+# end of the file, so body edits there move no other item's span.
+EDIT_PATTERNS = [
+    ("comment at EOF", "", lambda t: t + "\n// cargo-fork-bench: comment\n"),
+    ("comment at top", "", lambda t: "// cargo-fork-bench: comment\n" + t),
+    ("private body, same length",
+     "\n#[allow(dead_code)]\nfn cargo_fork_bench_private() -> u32 { 1 }\n",
+     lambda t: t.replace("fn cargo_fork_bench_private() -> u32 { 1 }", "fn cargo_fork_bench_private() -> u32 { 2 }")),
+    ("private body, longer",
+     "\n#[allow(dead_code)]\nfn cargo_fork_bench_private() -> u32 { 1 }\n",
+     lambda t: t.replace("fn cargo_fork_bench_private() -> u32 { 1 }", "fn cargo_fork_bench_private() -> u32 { 1 + 1 }")),
+    ("private item added", "",
+     lambda t: t + "\n#[allow(dead_code)]\nfn cargo_fork_bench_added() -> u32 { 3 }\n"),
+    ("generic body",
+     "\n#[doc(hidden)]\npub fn cargo_fork_bench_generic<T: Into<u64>>(t: T) -> u64 { t.into() + 1 }\n",
+     lambda t: t.replace("t.into() + 1 }", "t.into() + 2 }")),
+    ("pub signature",
+     "\n#[doc(hidden)]\npub fn cargo_fork_bench_pub(x: u32) -> u32 { x }\n",
+     lambda t: t.replace("cargo_fork_bench_pub(x: u32) -> u32", "cargo_fork_bench_pub(x: u64) -> u64")),
+]
+
+
 def load_projects() -> dict[str, Project]:
     data = tomllib.loads((HERE / "projects.toml").read_text())
     return {name: Project(name=name, **cfg) for name, cfg in data.items()}
@@ -867,7 +924,7 @@ def cmd_report(args):
         return "-" if n is None else f"{n:.2f}s"
 
     md = args.markdown
-    cols = ["wall", "cpu", "peak mem", "written", "disk", "lock waits"]
+    cols = ["wall", "cpu", "peak mem", "written", "disk", "lock waits", "compiled"]
     header = ["os", "project", "scenario", "step"] + [f"{v} {c}" for v in variants for c in cols]
     rows = []
     for (os_, proj, scen, step), by_variant in steps.items():
@@ -883,7 +940,8 @@ def cmd_report(args):
                     size(med(recs, lambda r: r.get("maxrss_bytes"))),
                     size(med(recs, lambda r: r.get("write_bytes"))),
                     size(med(recs, lambda r: (r["disk"] or {}).get("total"))),
-                    str(max(sum(c["lock_waits"] for c in r["cmds"]) for r in recs))]
+                    str(max(sum(c["lock_waits"] for c in r["cmds"]) for r in recs)),
+                    str(max(sum(c.get("compiled", 0) for c in r["cmds"]) for r in recs))]
         rows.append(row)
     if md:
         print("| " + " | ".join(header) + " |")

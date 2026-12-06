@@ -885,6 +885,8 @@ Caused by:
     // Make sure we still only compile one version of the git repo
     println!("build");
     p.cargo("check")
+        // Fork: `dep1`/`dep2` don't use `bar`; `early-cutoff` would skip `foo`.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .with_stderr_data(
             str![[r#"
 [CHECKING] bar v0.5.0 ([ROOTURL]/bar#[..])
@@ -2935,6 +2937,8 @@ fn include_overrides_gitignore() {
     p.cargo("check").run();
     p.change_file("ignored.txt", "Trigger rebuild.");
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.5.0 ([ROOT]/foo): the precalculated components changed
 [COMPILING] foo v0.5.0 ([ROOT]/foo)

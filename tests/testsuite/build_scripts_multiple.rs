@@ -736,6 +736,8 @@ fn bar() {
     // Editing foo.txt will also recompile now since they are separate build scripts
     p.change_file("assets/foo.txt", "foo updated");
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .masquerade_as_nightly_cargo(&["multiple-build-scripts"])
         .with_stderr_data(str![[r#"
 [DIRTY] foo v0.1.0 ([ROOT]/foo): [..]

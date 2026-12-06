@@ -375,7 +375,7 @@ fn doc_with_artifact_dep_is_stable() {
         .masquerade_as_nightly_cargo(&["bindeps"])
         .env("CARGO_FORK_MODE", "default")
         .with_stderr_data(str![[r#"
-[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [..] target(s) in [ELAPSED]s
 [GENERATED] [ROOT]/foo/target/doc/foo/index.html
 
 "#]])

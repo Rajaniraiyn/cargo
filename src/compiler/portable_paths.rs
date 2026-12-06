@@ -125,14 +125,17 @@ pub fn applies(bcx: &BuildContext<'_, '_>, unit: &Unit) -> Result<(), Skip> {
     Ok(())
 }
 
-/// Whether a user flag already deals with paths: remapping, or coverage,
-/// whose reports must find sources from wherever the tool runs.
+/// Whether a user flag already deals with paths: remapping, coverage (whose
+/// reports must find sources from wherever the tool runs), or PGO (the remap
+/// changes symbol names, so a profile from an unremapped build wouldn't match).
 fn touches_paths(flag: &str) -> bool {
     flag.starts_with("--remap-path")
         || flag.starts_with("-Zremap")
         || flag.contains("remap-cwd-prefix")
         || flag.contains("instrument-coverage")
         || flag.contains("profile-generate")
+        || flag.contains("profile-use")
+        || flag.contains("profile-sample-use")
 }
 
 /// The rustc arguments for a unit that [`applies`]: the workspace root, in
@@ -171,6 +174,8 @@ mod tests {
             "-Cinstrument-coverage",
             "instrument-coverage",
             "-Cprofile-generate=/tmp/pgo",
+            "-Cprofile-use=/tmp/merged.profdata",
+            "-Zprofile-sample-use=/tmp/a.prof",
         ] {
             assert!(touches_paths(f), "{f}");
         }

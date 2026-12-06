@@ -629,6 +629,8 @@ fn bust_patched_dep() {
     p.change_file("reg1new/src/lib.rs", "// modified");
 
     p.cargo("build -v")
+        // Fork: `registry2` doesn't use `registry1`; `early-cutoff` would skip `foo`.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .env("CARGO_BUILD_FINGERPRINT", "mtime").with_stderr_data(str![[r#"
 [DIRTY] registry1 v0.1.0 ([ROOT]/foo/reg1new): the file `reg1new/src/lib.rs` has changed ([TIME_DIFF_AFTER_LAST_BUILD])
 [COMPILING] registry1 v0.1.0 ([ROOT]/foo/reg1new)
@@ -1046,6 +1048,8 @@ fn simulated_docker_deps_stay_cached() {
         // in it. It differs between builds because one has nsec=0 and the other
         // likely has a nonzero nsec. Hence, the rebuild.
         p.cargo("build -v")
+            // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+            .env("CARGO_FORK_DISABLE", "early-cutoff")
             .env("CARGO_BUILD_FINGERPRINT", "mtime")
             .with_stderr_data(
                 str![[r#"
@@ -1386,6 +1390,8 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
 
     // The first one is expected to rerun build script
     p.cargo("check -v")
+        // Fork: the script reruns with the same output; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .env("CARGO_BUILD_FINGERPRINT", "mtime")
         .env("CARGO_INCREMENTAL", "1")
         .with_stderr_data(str![[r#"

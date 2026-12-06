@@ -763,7 +763,12 @@ fn real_compiler_objects_are_identical() {
         "{second}"
     );
     assert!(!second.contains("miss\tstored\tsrc/a.c"), "{second}");
-    assert!(second.contains("miss\tstored\tsrc/b.c"), "{second}");
+    // `b.c` includes a header from `OUT_DIR`, which differs per target dir.
+    // With gcc on Linux its object names that directory, so it isn't shared;
+    // Apple clang leaves it out, and sharing is then fine if the bytes match
+    // (checked below).
+    let b_shared = !second.contains("miss\tstored\tsrc/b.c");
+    assert!(!(b_shared && cfg!(target_os = "linux")), "{second}");
     // What the compiler produces without the cache.
     cargo("build --target-dir t3", "native-object-cache");
 
@@ -785,6 +790,9 @@ fn real_compiler_objects_are_identical() {
     };
     assert_eq!(obj("t2", "a.o"), obj("t3", "a.o"));
     assert_eq!(obj("t1", "a.o"), obj("t3", "a.o"));
+    if b_shared {
+        assert_eq!(obj("t2", "b.o"), obj("t3", "b.o"));
+    }
 
     // A `stddef.h` in the package's `include` now comes before the
     // compiler's own: `a.c` misses.

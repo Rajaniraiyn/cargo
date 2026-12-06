@@ -353,6 +353,39 @@ impl UnitLocks {
         Ok(stamp)
     }
 
+    /// Fork `early-cutoff`: takes the dirty unit at `path` exclusively, if
+    /// that is possible without waiting and nobody has touched it since
+    /// [`UnitLocks::record_dirty`] returned `planned_stamp`. On `true` the
+    /// caller holds it and must call [`UnitLocks::release_claim`] or
+    /// [`UnitLocks::abandon_claim`]. Never waits, so it can't be part of a
+    /// cycle; on `false` the job takes the usual dirty path.
+    pub fn try_claim(&self, path: &Path, planned_stamp: &[u8]) -> CargoResult<bool> {
+        let lock = self.get(path)?;
+        if lock.held() != Held::None || !lock.try_exclusive()? {
+            return Ok(false);
+        }
+        let stamp = read_stamp(lock.file())
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if stamp != planned_stamp {
+            lock.unlock()?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Ends a [`UnitLocks::try_claim`] after the unit's fingerprint was
+    /// rewritten: a new stamp, then back to the shared lock a fresh unit holds.
+    pub fn release_claim(&self, path: &Path) -> CargoResult<()> {
+        let lock = self.get(path)?;
+        write_stamp(lock.file()).with_context(|| format!("failed to write {}", path.display()))?;
+        lock.downgrade()
+    }
+
+    /// Ends a [`UnitLocks::try_claim`] without having changed the unit.
+    pub fn abandon_claim(&self, path: &Path) -> CargoResult<()> {
+        self.get(path)?.unlock()
+    }
+
     /// Runs `f` while holding the unit at `path` exclusively, if that is
     /// possible right now without waiting and nobody has rebuilt the unit
     /// since the snapshot. Writes a new stamp afterwards (the unit's outputs

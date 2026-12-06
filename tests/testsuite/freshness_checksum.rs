@@ -821,6 +821,8 @@ fn bust_patched_dep() {
     p.change_file("reg1new/src/lib.rs", "// modified");
 
     p.cargo("build -v")
+        // Fork: `registry2` doesn't use `registry1`; `early-cutoff` would skip `foo`.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .env("CARGO_BUILD_FINGERPRINT", "content")
         .arg("-Zchecksum-freshness")
         .masquerade_as_nightly_cargo(&["checksum-freshness"])
@@ -1621,6 +1623,8 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
 
     // The first one is expected to rerun build script
     p.cargo("check -v")
+        // Fork: the build script's output is unchanged; `early-cutoff` would skip rustc.
+        .env("CARGO_FORK_DISABLE", "early-cutoff")
         .env("CARGO_BUILD_FINGERPRINT", "content")
         .arg("-Zchecksum-freshness")
         .masquerade_as_nightly_cargo(&["checksum-freshness"])
