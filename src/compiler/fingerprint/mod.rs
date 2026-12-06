@@ -1899,6 +1899,18 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     Ok(fingerprint)
 }
 
+/// Whether `unit` is up to date, like [`prepare_target`] decides, but without
+/// its side effects: nothing is logged or written. Used by the fork's
+/// `cross-command-reuse` (see [`crate::compiler::cross_command`]).
+pub fn is_up_to_date(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<bool> {
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let fingerprint = calculate(build_runner, unit)?;
+    Ok(matches!(
+        _compare_old_fingerprint(&loc, &fingerprint),
+        Ok(FingerprintComparison::Fresh)
+    ))
+}
+
 /// Moving a unit's current generation aside before it is rebuilt (fork
 /// `content-freshness`), so a later build can switch back to it.
 ///
@@ -1974,6 +1986,8 @@ fn unit_generations(
     unit: &Unit,
 ) -> Option<content::UnitGenerations> {
     if !content_mode(build_runner, unit)
+        // A `cross-command-reuse` probe must not switch generations.
+        || build_runner.fork_probe
         || unit.mode.is_run_custom_build()
         || unit.mode.is_doc()
         || unit.mode.is_doc_scrape()

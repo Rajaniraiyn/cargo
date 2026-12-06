@@ -35,6 +35,7 @@ pub(crate) mod build_runner;
 mod compilation;
 mod compile_kind;
 mod crate_type;
+pub(crate) mod cross_command;
 mod custom_build;
 pub(crate) mod fingerprint;
 pub mod future_incompat;
@@ -724,10 +725,18 @@ fn link_targets(
     let package_id = unit.pkg.package_id();
     let manifest_path = PathBuf::from(unit.pkg.manifest_path());
     let profile = unit.profile.clone();
-    let unit_mode = unit.mode;
+    let mut unit_mode = unit.mode;
     let features = unit.features.iter().map(|s| s.to_string()).collect();
     let json_messages = bcx.build_config.emit_json();
-    let executable = build_runner.get_executable(unit)?;
+    let mut executable = build_runner.get_executable(unit)?;
+    // Fork `cross-command-reuse`: a build unit standing in for a check unit
+    // reports itself like the check unit would (see `cross_command`).
+    let mut only_rmeta = false;
+    if let Some(original) = build_runner.substitutes.get(unit) {
+        unit_mode = original.mode;
+        executable = None;
+        only_rmeta = outputs.iter().any(|o| o.flavor == FileFlavor::Rmeta);
+    }
     let shared_artifact_dir = build_runner.locking == LockingMode::Fork;
     let mut target = Target::clone(&unit.target);
     if let TargetSourcePath::Metabuild = target.src_path() {
@@ -750,6 +759,9 @@ fn link_targets(
             // This may have been a `cargo rustc` command which changes the
             // output, so the source may not actually exist.
             if !src.exists() {
+                continue;
+            }
+            if only_rmeta && output.flavor != FileFlavor::Rmeta {
                 continue;
             }
             let Some(dst) = output.hardlink.as_ref() else {

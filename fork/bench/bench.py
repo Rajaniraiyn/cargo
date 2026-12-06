@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = Path(os.environ.get("CARGO_BENCH_ROOT", Path.home() / ".cache" / "cargo-fork-bench"))
 EDIT_MARKER = "\n// cargo-fork-bench edit\n"
 LOCK_WAIT = "Blocking waiting for file lock"
-SCENARIOS = ["identity", "cold", "warm", "branch", "concurrent", "worktrees", "worktrees-parallel", "install"]
+SCENARIOS = ["identity", "cold", "warm", "branch", "concurrent", "cross-command", "worktrees", "worktrees-parallel", "install"]
 EXE = ".exe" if sys.platform == "win32" else ""
 
 
@@ -449,6 +449,38 @@ class Bench:
         self.step("warm", "test --no-run", cmd("test", "test", "--no-run"), home, [tgt])
         self.cleanup(d)
 
+    def run_cross_command(self):
+        """The commands people and agents mix in one workspace, one after another.
+
+        Each step runs after all the previous ones in the same target dir, so it
+        shows what a command compiles that an earlier, different command already
+        compiled (or invalidated). The RA-like step is rust-analyzer's flycheck
+        without `--workspace` (some workspaces have members that need nightly).
+        """
+        d = self.scenario_dir("cross-command")
+        home = self.warm_home()
+        src = self.checkout(d / "src")
+        self.prefetch(src, home)
+        tgt = src / "target"
+        sc = "cross-command"
+        cmd = lambda label, *args: [self.cargo_cmd(sc, label, list(args), src)]
+        self.step(sc, "build (empty target)", cmd("build", "build"), home, [tgt])
+        self.step(sc, "check after build", cmd("check", "check"), home, [tgt])
+        self.step(sc, "clippy after check", cmd("clippy", "clippy"), home)
+        self.step(sc, "check after clippy", cmd("check-2", "check"), home)
+        self.step(sc, "doc --no-deps", cmd("doc", "doc", "--no-deps"), home)
+        self.step(sc, "test --no-run", cmd("test", "test", "--no-run"), home, [tgt])
+        self.step(sc, "RA-like check after test",
+                  cmd("ra", "check", "--all-targets", "--message-format=json"), home, [tgt])
+        self.edit(src, self.project.leaf)
+        self.step(sc, "edit leaf, build", cmd("edit-build", "build"), home)
+        self.step(sc, "check after edit+build", cmd("edit-check", "check"), home)
+        self.edit(src, self.project.leaf)
+        self.step(sc, "edit leaf, check", cmd("edit2-check", "check"), home)
+        self.step(sc, "build after edit+check", cmd("edit2-build", "build"), home)
+        self.step(sc, "check after that build", cmd("edit2-check2", "check"), home, [tgt])
+        self.cleanup(d)
+
     def run_identity(self):
         """Build without incremental (whose output is not reproducible) and hash every artifact.
 
@@ -575,7 +607,7 @@ def cmd_run(args):
     projects = load_projects()
     root = args.root.resolve()
     toolchain_bin = find_toolchain_bin(args.toolchain_bin)
-    variants = {"stock": toolchain_bin / f"cargo{EXE}"}
+    variants = {} if args.no_stock else {"stock": toolchain_bin / f"cargo{EXE}"}
     for v in args.cargo:
         label, _, path = v.partition("=")
         variants[label] = Path(path).resolve()
@@ -707,6 +739,8 @@ def main():
     run.add_argument("--root", type=Path, default=DEFAULT_ROOT, help=f"work and results directory ({DEFAULT_ROOT})")
     run.add_argument("--run-id", help="name for the results file (default: a timestamp)")
     run.add_argument("--repeat", type=int, default=1)
+    run.add_argument("--no-stock", action="store_true",
+                     help="don't run the toolchain's own cargo (compare --cargo variants only)")
     run.add_argument("--worktrees", type=int, default=4, help="worktree count for the worktree scenarios")
     run.add_argument("--jobs", type=int, help="CARGO_BUILD_JOBS (default: cargo's)")
     run.add_argument("--keep", action="store_true", help="keep checkouts and targets after each scenario")
