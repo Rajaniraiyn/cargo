@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::prelude::*;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{Project, git, paths, str};
+use cargo_test_support::{Project, fork_stock_mode, git, paths, str};
 
 /// Whether libraries are seeded on this platform. On Windows object files
 /// record their own absolute path, so libraries fail the path check (until
@@ -119,6 +119,10 @@ fn out_dir_of(build: &Path, pkg: &str) -> PathBuf {
 
 #[cargo_test]
 fn worktree_is_seeded_and_fresh() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
+        return;
+    }
     let (p, wt1) = setup();
     if !SEEDS {
         // Windows objects name their own path (CodeView `S_OBJNAME` with
@@ -211,6 +215,10 @@ fn disabled_deviation_does_not_seed() {
 
 #[cargo_test]
 fn custom_target_dir_is_seeded() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
+        return;
+    }
     let (p, wt1) = setup();
     let custom = paths::root().join("custom");
     if !SEEDS {
@@ -244,6 +252,10 @@ fn custom_target_dir_is_seeded() {
 
 #[cargo_test]
 fn the_source_is_not_changed() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
+        return;
+    }
     let (p, wt1) = setup();
     let wt0_build = p.root().join("target/debug/build");
     let before = out_dir_of(&wt0_build, "gen");
@@ -265,6 +277,10 @@ fn the_source_is_not_changed() {
 
 #[cargo_test]
 fn busy_source_is_not_seeded() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
+        return;
+    }
     let (p, wt1) = setup();
     // Another build holds wt0's build directory.
     let lock = fs::File::open(p.root().join("target/debug/.cargo-build-lock")).unwrap();
@@ -281,6 +297,10 @@ fn busy_source_is_not_seeded() {
 #[cfg(unix)]
 #[cargo_test]
 fn seeding_error_falls_back_to_building() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `shared-store` deviation, which stock mode turns off");
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
 
     let (p, wt1) = setup();
