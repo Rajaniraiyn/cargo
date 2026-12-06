@@ -119,7 +119,7 @@
 //!   then unlocks once, which drops the exclusive one, so the downgrade is
 //!   atomic.
 //! - On NFS, and on any filesystem where a second handle can take an exclusive
-//!   lock while we hold a shared one ([`locks_conflict`]), locks protect
+//!   lock while we hold a shared one ([`why_locks_dont_conflict`]), locks protect
 //!   nothing. Cargo then falls back to stock behaviour (one exclusive
 //!   build-directory lock, itself a no-op on NFS, exactly as in stock Cargo).
 
@@ -692,18 +692,19 @@ fn downgrade(file: &File) -> io::Result<()> {
 ///
 /// This also catches filesystems that only emulate locks per process (as
 /// NFS clients do for `flock`), and ones where locking "succeeds" because it
-/// is unsupported.
-pub fn locks_conflict(path: &Path) -> bool {
-    let Ok(other) = OpenOptions::new().read(true).write(true).open(path) else {
-        return false;
+/// is unsupported. Returns why not, or `None` if they do.
+pub fn why_locks_dont_conflict(path: &Path) -> Option<String> {
+    let other = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) => return Some(format!("can't open a second handle: {e}")),
     };
     match flock::try_lock_exclusive(&other) {
-        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::WouldBlock) => None,
         Ok(()) => {
             let _ = flock::unlock(&other);
-            false
+            Some("a second handle locked it exclusively while it was held shared".to_string())
         }
-        Err(TryLockError::Error(_)) => false,
+        Err(TryLockError::Error(e)) => Some(format!("locking failed: {e}")),
     }
 }
 
@@ -841,7 +842,7 @@ mod tests {
         let path = dir.path().join(".cargo-build-lock");
         let a = open(&path);
         flock::lock_shared(&a).unwrap();
-        assert!(locks_conflict(&path));
+        assert_eq!(why_locks_dont_conflict(&path), None);
     }
 
     #[test]

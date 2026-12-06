@@ -200,6 +200,12 @@ impl Layout {
             // Stock Cargo takes no lock at all on NFS, where locks are known
             // to be broken. Per-unit locks can't work there either.
             if locking == LockingMode::Fork {
+                ws.gctx().shell().verbose(|s| {
+                    s.note(format!(
+                        "{} is on NFS; per-unit locks are off",
+                        build_dest.display()
+                    ))
+                })?;
                 locking = LockingMode::Coarse;
             }
             None
@@ -221,16 +227,18 @@ impl Layout {
                         ws.gctx(),
                         "build directory",
                     )?;
-                    if crate::compiler::unit_locks::locks_conflict(lock.path()) {
-                        Some(lock)
-                    } else {
+                    let why_not = crate::compiler::unit_locks::why_locks_dont_conflict(lock.path());
+                    if let Some(why_not) = why_not {
                         // Locks on this filesystem don't exclude each other
                         // (or aren't supported), so per-unit locks would
                         // protect nothing. Behave exactly like stock Cargo.
-                        tracing::debug!(
-                            "file locks don't conflict in {}; using the whole-directory lock",
-                            build_dest.display()
-                        );
+                        ws.gctx().shell().verbose(|s| {
+                            s.note(format!(
+                                "file locks don't exclude each other in {} ({why_not}); \
+                                 using the whole build directory lock",
+                                build_dest.display()
+                            ))
+                        })?;
                         drop(lock);
                         locking = LockingMode::Coarse;
                         Some(build_dest.open_rw_exclusive_create(
@@ -238,6 +246,8 @@ impl Layout {
                             ws.gctx(),
                             "build directory",
                         )?)
+                    } else {
+                        Some(lock)
                     }
                 }
             }
