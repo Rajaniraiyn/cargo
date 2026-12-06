@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = Path(os.environ.get("CARGO_BENCH_ROOT", Path.home() / ".cache" / "cargo-fork-bench"))
 EDIT_MARKER = "\n// cargo-fork-bench edit\n"
 LOCK_WAIT = "Blocking waiting for file lock"
-SCENARIOS = ["identity", "cold", "warm", "branch", "concurrent", "worktrees", "worktrees-parallel", "install"]
+SCENARIOS = ["identity", "cold", "warm", "branch", "concurrent", "worktrees", "worktrees-parallel", "install", "objcache"]
 EXE = ".exe" if sys.platform == "win32" else ""
 
 
@@ -295,6 +295,8 @@ class Project:
     leaf: str
     core: str
     install: str | None = None
+    features: str | None = None  # passed as --features to build/check/clippy/test
+    env: dict | None = None  # extra environment for every cargo command
 
 
 @dataclass
@@ -346,6 +348,7 @@ class Bench:
             env["PATH"] = f"{Path(proxy).parent}{os.pathsep}{os.environ['PATH']}"
         if self.jobs:
             env["CARGO_BUILD_JOBS"] = str(self.jobs)
+        env.update(self.project.env or {})
         env.update(self.variant_env)
         return env
 
@@ -358,6 +361,20 @@ class Bench:
     # checkouts --------------------------------------------------------------
     def mirror(self) -> Path:
         m = self.root / "mirrors" / f"{self.project.name}.git"
+        if not m.exists() and self.project.repo.startswith("local:"):
+            # A small project kept in this repository (`local:<dir>` relative
+            # to fork/bench), committed once into a mirror.
+            src = HERE / self.project.repo.removeprefix("local:")
+            tmp = self.root / "mirrors" / f"{self.project.name}.tmp"
+            if tmp.exists():
+                rmtree(tmp)
+            shutil.copytree(src, tmp)
+            sh("git", "init", "-q", tmp)
+            sh("git", "-C", tmp, "add", "-A")
+            sh("git", "-C", tmp, "-c", "user.name=bench", "-c", "user.email=bench@localhost",
+               "commit", "-q", "-m", "bench project")
+            sh("git", "clone", "-q", "--bare", tmp, m)
+            rmtree(tmp)
         if not m.exists():
             print(f"  mirroring {self.project.repo}", file=sys.stderr)
             sh("git", "clone", "-q", "--bare", self.project.repo, m)
@@ -376,20 +393,36 @@ class Bench:
     def cargo_cmd(self, scenario: str, label: str, args: list[str], cwd: Path) -> dict:
         logdir = self.logs / f"{self.project.name}-{self.variant}-{scenario}-{self.repeat_index}"
         logdir.mkdir(parents=True, exist_ok=True)
+        if self.project.features and args and args[0] in ("build", "check", "clippy", "test"):
+            args = [*args, "--features", self.project.features]
         return {"label": label, "argv": [str(self.cargo), *args], "cwd": str(cwd), "log": str(logdir / f"{label}.log")}
 
-    def step(self, scenario: str, step: str, cmds: list[dict], home: Path, disk: list[Path] = ()):
+    def step(self, scenario: str, step: str, cmds: list[dict], home: Path, disk: list[Path] = (),
+             objcache_log: Path | None = None):
         free = shutil.disk_usage(self.work).free / 2**30
         if free < self.min_free_gb:
             raise SystemExit(f"only {free:.1f} GiB free under {self.work}; stopping (see --min-free-gb)")
+        env = self.env(home)
+        if objcache_log:
+            # The fork's native-object-cache logs one line per compiler call.
+            objcache_log.unlink(missing_ok=True)
+            env["CARGO_FORK_OBJCACHE_LOG"] = str(objcache_log)
         r = subprocess.run([sys.executable, "-I", __file__, "_exec", json.dumps({"cmds": cmds})],
-                           env=self.env(home), text=True, capture_output=True)
+                           env=env, text=True, capture_output=True)
         if r.returncode != 0:
             raise SystemExit(f"step runner failed: {r.stderr}")
         res = json.loads(r.stdout)
         rec = {"type": "step", "project": self.project.name, "variant": self.variant, "os": sys.platform,
                "scenario": scenario, "step": step, "repeat": self.repeat_index, **res,
                "disk": disk_usage(list(disk)) if disk else None}
+        if objcache_log:
+            counts: dict[str, int] = {}
+            if objcache_log.exists():
+                for line in objcache_log.read_text(errors="replace").splitlines():
+                    outcome, _, detail = line.partition("\t")
+                    key = "stored" if detail.startswith("stored") else outcome
+                    counts[key] = counts.get(key, 0) + 1
+            rec["objcache"] = counts
         self.out.write(json.dumps(rec) + "\n")
         self.out.flush()
         failed = [c for c in res["cmds"] if c["exit"] != 0]
@@ -397,6 +430,7 @@ class Bench:
         cpu = res.get("user_s", 0) + res.get("sys_s", 0)
         print(f"  {scenario:<18} {step:<26} {res['wall_s']:>8.2f}s  cpu {cpu:>8.1f}s"
               f"  rss {res.get('maxrss_bytes', 0) / 2**20:>6.0f}M  written {written:>8.0f}M"
+              f"{'  objcache ' + json.dumps(rec['objcache']) if rec.get('objcache') else ''}"
               f"{'  FAILED ' + ','.join(c['label'] for c in failed) if failed else ''}", file=sys.stderr)
         for c in failed:
             log = next(x["log"] for x in cmds if x["label"] == c["label"])
@@ -534,6 +568,34 @@ class Bench:
         self.step("worktrees-parallel", f"build {len(trees)} at once",
                   [self.cargo_cmd("worktrees-parallel", f"build-wt{i}", ["build"], wt) for i, wt in enumerate(trees)],
                   home, [t / "target" for t in trees])
+        self.cleanup(d)
+
+    def run_objcache(self):
+        """Build scripts' C compiles after one build: a new clone, target dir and worktree.
+
+        Starts with an empty native object cache (`$CARGO_HOME/.fork/objcache`).
+        Each step records the cache's hits and misses (`objcache` in the record).
+        """
+        d = self.scenario_dir("objcache")
+        home = self.warm_home()
+        cache = home / ".fork" / "objcache"
+        if cache.exists():
+            rmtree(cache)
+        a = self.checkout(d / "a")
+        self.prefetch(a, home)
+        logs = self.logs / f"{self.project.name}-{self.variant}-objcache-{self.repeat_index}"
+
+        def build(label, step, cwd, disk, *extra):
+            self.step("objcache", step, [self.cargo_cmd("objcache", label, ["build", *extra], cwd)], home, [disk],
+                      objcache_log=logs / f"objcache-{label}.log")
+
+        build("build-a", "build (empty cache)", a, a / "target")
+        b = self.checkout(d / "b")
+        build("build-b", "new clone (warm cache)", b, b / "target")
+        build("build-t2", "new target dir (warm cache)", a, d / "t2", "--target-dir", str(d / "t2"))
+        wt = d / "wt"
+        sh("git", "-C", a, "worktree", "add", "-q", "--detach", wt, self.project.rev)
+        build("build-wt", "new worktree (warm cache)", wt, wt / "target")
         self.cleanup(d)
 
     def run_install(self):

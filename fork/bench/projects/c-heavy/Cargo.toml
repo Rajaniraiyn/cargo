@@ -1,0 +1,13 @@
+[package]
+name = "c-heavy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ring = "0.17"
+aws-lc-rs = "1"
+zstd = "0.13"
+rusqlite = { version = "0.37", features = ["bundled"] }
+git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
+
+[workspace]
