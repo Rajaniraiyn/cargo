@@ -180,14 +180,17 @@ fn fast_rustc_skips_the_proxy() {
     for line in log.iter().filter(|l| l.starts_with("direct")) {
         assert!(line.contains("toolchain=fake-toolchain"), "{line}");
         assert!(line.contains(&format!("home={}", home.display())), "{line}");
+        // On Windows cargo overwrites `PATH` (the dylib search path) for rustc,
+        // so only the other two variables are set there.
         assert!(
-            line.contains(&format!(
-                "path0={}",
-                home.join("toolchains")
-                    .join("fake-toolchain")
-                    .join("bin")
-                    .display()
-            )),
+            cfg!(windows)
+                || line.contains(&format!(
+                    "path0={}",
+                    home.join("toolchains")
+                        .join("fake-toolchain")
+                        .join("bin")
+                        .display()
+                )),
             "{line}"
         );
     }
