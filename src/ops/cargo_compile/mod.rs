@@ -42,7 +42,7 @@ use std::sync::Arc;
 use crate::compiler::UserIntent;
 use crate::compiler::unit_dependencies::build_unit_dependencies;
 use crate::compiler::unit_graph::{self, UnitDep, UnitGraph};
-use crate::compiler::{BuildConfig, BuildContext, BuildRunner, Compilation};
+use crate::compiler::{BuildConfig, BuildContext, Compilation};
 use crate::compiler::{CompileKind, CompileTarget, RustcTargetData, Unit};
 use crate::compiler::{DefaultExecutor, Executor, UnitInterner};
 use crate::compiler::{DepKindSet, UnitIndex};
@@ -196,22 +196,35 @@ fn compile_ws<'a>(
         }
     }
 
-    let bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
+    let mut bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
 
     if options.build_config.unit_graph {
         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
         return Compilation::new(&bcx);
     }
     crate::workspace::gc::auto_gc(bcx.gctx);
-    let build_runner = BuildRunner::new(&bcx)?;
+    // Fork `cross-command-reuse`: use units an earlier `build` left fresh in
+    // place of check units.
+    let mut plan = crate::compiler::cross_command::plan(&mut bcx, &interner)?;
     if options.build_config.dry_run {
-        build_runner.dry_run()
-    } else {
+        return crate::compiler::cross_command::runner(&bcx, plan.as_ref())?.dry_run();
+    }
+    let mut whole_directory_lock = false;
+    loop {
+        let mut build_runner = crate::compiler::cross_command::runner(&bcx, plan.as_ref())?;
+        build_runner.whole_directory_lock = whole_directory_lock;
         match build_runner.compile(exec) {
+            // Fork `cross-command-reuse`: a reused unit changed between
+            // planning and locking. Nothing has run yet; compile the original
+            // graph instead.
+            Err(e) if plan.is_some() && crate::compiler::cross_command::Fallback::is(&e) => {
+                tracing::debug!("not reusing units: {e:?}");
+                plan.take().unwrap().restore(&mut bcx);
+            }
             // Fork `locking`: another process needs units this one uses while
             // this one needs units it uses. All our locks are released by now;
             // start over the stock way, after the other processes are done.
-            Err(e) if crate::compiler::unit_locks::Restart::is(&e) => {
+            Err(e) if !whole_directory_lock && crate::compiler::unit_locks::Restart::is(&e) => {
                 tracing::debug!("restarting: {e:?}");
                 ws.gctx().shell().status_with_color(
                     "Restarting",
@@ -219,11 +232,9 @@ fn compile_ws<'a>(
                      needs build units this one uses",
                     &crate::util::style::NOTE,
                 )?;
-                let mut build_runner = BuildRunner::new(&bcx)?;
-                build_runner.whole_directory_lock = true;
-                build_runner.compile(exec)
+                whole_directory_lock = true;
             }
-            result => result,
+            result => return result,
         }
     }
 }

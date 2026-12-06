@@ -1,0 +1,313 @@
+//! Tests for the fork's `cross-command-reuse` deviation: `check`, `clippy`
+//! and `doc` use the units an earlier `build` left fresh.
+//!
+//! See `src/compiler/cross_command.rs` for the design. Each test sets
+//! `CARGO_FORK_MODE` itself, since the testsuite may run with the fork in
+//! either mode (see `__CARGO_FORK_TEST_MODE`).
+
+use std::fs;
+
+use crate::prelude::*;
+use crate::utils::tools;
+use cargo_test_support::registry::Package;
+use cargo_test_support::{Project, project, str};
+
+/// A binary package `foo` with a registry dependency `dep` (with a build
+/// script) and a path dependency `bar` that depends on `dep` too.
+fn workspace() -> Project {
+    Package::new("dep", "1.0.0")
+        .file(
+            "src/lib.rs",
+            "pub fn dep() -> u32 { env!(\"DEP_VALUE\").len() as u32 }",
+        )
+        .file(
+            "build.rs",
+            "fn main() { println!(\"cargo::rustc-env=DEP_VALUE=abc\"); }",
+        )
+        .publish();
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "bar" }
+                dep = "1.0"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", bar::bar() + dep::dep()); }",
+        )
+        .file(
+            "bar/Cargo.toml",
+            r#"
+                [package]
+                name = "bar"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                dep = "1.0"
+            "#,
+        )
+        .file(
+            "bar/src/lib.rs",
+            "pub fn bar() -> u32 { dep::dep() }\n#[test] fn t() { assert_eq!(bar(), 3); }",
+        )
+        .build()
+}
+
+/// Counts rustc invocations in `-v` output.
+fn rustc_calls(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .filter(|l| l.contains("Running `") && l.contains("rustc --crate-name"))
+        .count()
+}
+
+fn stderr_of(execs: &mut cargo_test_support::Execs) -> String {
+    String::from_utf8(execs.run().stderr).unwrap()
+}
+
+#[cargo_test]
+fn check_after_build_is_fresh() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    p.cargo("check -v")
+        .env("CARGO_FORK_MODE", "default")
+        .with_stderr_data(
+            str![[r#"
+[FRESH] dep v1.0.0
+[FRESH] bar v0.1.0 ([ROOT]/foo/bar)
+[FRESH] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+            .unordered(),
+        )
+        .run();
+    // `build` is still fresh too: `check` didn't touch its units.
+    p.cargo("build -v")
+        .env("CARGO_FORK_MODE", "default")
+        .with_stderr_does_not_contain("[RUNNING] `rustc[..]")
+        .with_stderr_does_not_contain("[COMPILING][..]")
+        .run();
+}
+
+#[cargo_test]
+fn check_after_build_stock_mode_compiles() {
+    for env in [
+        ("CARGO_FORK_MODE", "stock"),
+        ("CARGO_FORK_DISABLE", "cross-command-reuse"),
+    ] {
+        let p = workspace();
+        p.cargo("build").env(env.0, env.1).run();
+        p.cargo("check")
+            .env(env.0, env.1)
+            .with_stderr_data(
+                str![[r#"
+[CHECKING] dep v1.0.0
+[CHECKING] bar v0.1.0 ([ROOT]/foo/bar)
+[CHECKING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+                .unordered(),
+            )
+            .run();
+    }
+}
+
+#[cargo_test]
+fn check_after_edit_checks_against_build_units() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    // Only the binary changes: its dependencies come from `build`, and the
+    // binary itself is checked, not built.
+    p.change_file(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", bar::bar() * dep::dep()); }",
+    );
+    let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "default"));
+    assert!(stderr.contains("Fresh bar"), "{stderr}");
+    assert!(stderr.contains("Fresh dep"), "{stderr}");
+    assert!(stderr.contains("Checking foo"), "{stderr}");
+    assert_eq!(rustc_calls(&stderr), 1, "{stderr}");
+    assert!(stderr.contains("--emit=dep-info,metadata "), "{stderr}");
+
+    // A dependency changes: it is checked, nothing is built.
+    p.change_file("bar/src/lib.rs", "pub fn bar() -> u32 { dep::dep() + 1 }");
+    let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "default"));
+    assert!(stderr.contains("Fresh dep"), "{stderr}");
+    assert!(stderr.contains("Checking bar"), "{stderr}");
+    assert!(stderr.contains("Checking foo"), "{stderr}");
+    assert!(!stderr.contains("Compiling "), "{stderr}");
+    assert_eq!(rustc_calls(&stderr), 2, "{stderr}");
+
+    // The build afterwards rebuilds what changed and still works.
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    p.process(&p.bin("foo"))
+        .with_stdout_data(str![[r#"
+12
+
+"#]])
+        .run();
+    // And `check` reuses the new build units.
+    let stderr = stderr_of(p.cargo("check -v").env("CARGO_FORK_MODE", "default"));
+    assert_eq!(rustc_calls(&stderr), 0, "{stderr}");
+}
+
+#[cargo_test]
+fn check_does_not_uplift() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    let bin = p.bin("foo");
+    fs::remove_file(&bin).unwrap();
+    p.cargo("check").env("CARGO_FORK_MODE", "default").run();
+    assert!(!bin.exists(), "check must not write to the artifact dir");
+}
+
+#[cargo_test]
+fn check_json_messages_after_build() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    let out = p
+        .cargo("check --message-format=json")
+        .env("CARGO_FORK_MODE", "default")
+        .run();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let mut seen = Vec::new();
+    for line in stdout.lines() {
+        let msg: serde_json::Value = serde_json::from_str(line).unwrap();
+        if msg["reason"] != "compiler-artifact" || msg["target"]["kind"][0] == "custom-build" {
+            continue;
+        }
+        let name = msg["target"]["name"].as_str().unwrap().to_string();
+        assert_eq!(msg["fresh"], true, "{line}");
+        assert_eq!(msg["profile"]["test"], false, "{line}");
+        assert!(msg["executable"].is_null(), "{line}");
+        let files = msg["filenames"].as_array().unwrap();
+        assert!(!files.is_empty(), "{line}");
+        for f in files {
+            let f = f.as_str().unwrap();
+            assert!(
+                std::path::Path::new(f).exists(),
+                "{f} doesn't exist: {line}"
+            );
+            if msg["target"]["kind"][0] == "lib" {
+                assert!(f.ends_with(".rmeta"), "{line}");
+            }
+        }
+        seen.push(name);
+    }
+    seen.sort();
+    assert_eq!(seen, ["bar", "dep", "foo"], "{stdout}");
+}
+
+#[cargo_test]
+fn clippy_wrapper_runs_on_members_and_reuses_dependencies() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    // `bar` is a path dependency but not a workspace member, so the wrapper
+    // only runs for `foo`, as with stock Cargo.
+    let stderr = stderr_of(
+        p.cargo("check -v")
+            .env("CARGO_FORK_MODE", "default")
+            .env("RUSTC_WORKSPACE_WRAPPER", tools::echo_wrapper()),
+    );
+    assert!(stderr.contains("Fresh dep"), "{stderr}");
+    assert!(stderr.contains("Fresh bar"), "{stderr}");
+    assert!(stderr.contains("Checking foo"), "{stderr}");
+    assert!(
+        stderr.contains("WRAPPER CALLED: rustc --crate-name foo"),
+        "{stderr}"
+    );
+    assert_eq!(rustc_calls(&stderr), 1, "{stderr}");
+}
+
+#[cargo_test]
+fn doc_after_build_reuses_dependencies() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    let stderr = stderr_of(p.cargo("doc -v").env("CARGO_FORK_MODE", "default"));
+    assert!(!stderr.contains("Checking "), "{stderr}");
+    assert!(stderr.contains("Documenting foo"), "{stderr}");
+    assert!(p.root().join("target/doc/foo/index.html").exists());
+    assert!(p.root().join("target/doc/bar/index.html").exists());
+}
+
+#[cargo_test]
+fn check_tests_after_test_build() {
+    let p = workspace();
+    p.cargo("test --no-run -p bar")
+        .env("CARGO_FORK_MODE", "default")
+        .run();
+    let stderr = stderr_of(
+        p.cargo("check --tests -p bar -v")
+            .env("CARGO_FORK_MODE", "default"),
+    );
+    assert_eq!(rustc_calls(&stderr), 0, "{stderr}");
+}
+
+#[cargo_test]
+fn falls_back_when_reused_unit_changes() {
+    let p = workspace();
+    p.cargo("build").env("CARGO_FORK_MODE", "default").run();
+    // The test hook makes the check under locks fail, as if a file had changed
+    // after planning: the command must compile the plain check units.
+    p.cargo("check")
+        .env("CARGO_FORK_MODE", "default")
+        .env("__CARGO_TEST_FORK_CROSS_COMMAND_FALLBACK", "1")
+        .with_stderr_data(
+            str![[r#"
+[CHECKING] dep v1.0.0
+[CHECKING] bar v0.1.0 ([ROOT]/foo/bar)
+[CHECKING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+            .unordered(),
+        )
+        .run();
+}
+
+#[cargo_test]
+fn check_without_build_is_unchanged() {
+    let p = workspace();
+    p.cargo("check")
+        .env("CARGO_FORK_MODE", "default")
+        .with_stderr_data(
+            str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 2 packages to highest compatible versions
+[DOWNLOADING] crates ...
+[DOWNLOADED] dep v1.0.0 (registry `dummy-registry`)
+[COMPILING] dep v1.0.0
+[CHECKING] bar v0.1.0 ([ROOT]/foo/bar)
+[CHECKING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+            .unordered(),
+        )
+        .run();
+    // A build afterwards can't use check units; it compiles everything.
+    p.cargo("build")
+        .env("CARGO_FORK_MODE", "default")
+        .with_stderr_data(
+            str![[r#"
+[COMPILING] dep v1.0.0
+[COMPILING] bar v0.1.0 ([ROOT]/foo/bar)
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+            .unordered(),
+        )
+        .run();
+}
