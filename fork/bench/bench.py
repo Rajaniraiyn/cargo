@@ -297,15 +297,18 @@ def path_independence(a: Path, b: Path) -> dict:
            "only_a": sorted(ua.keys() - ub.keys()), "only_b": sorted(ub.keys() - ua.keys())}
     for key in sorted(ua.keys() & ub.keys()):
         fa, fb = files(ua[key]), files(ub[key])
-        out_dir_a = (ua[key] / "out").as_posix().encode()
-        out_dir_b = (ub[key] / "out").as_posix().encode()
-        names = any(n in data.replace(out_dir_a, b"") for data in fa.values() for n in needles)
+        def scrub(data: bytes, unit: Path) -> bytes:
+            for spelling in {str(unit / "out"), (unit / "out").as_posix()}:
+                data = data.replace(spelling.encode(), b"OUT_DIR")
+            return data
+
+        names = any(n in scrub(data, ua[key]) for data in fa.values() for n in needles)
         if names:
             res["not_portable"].append(key)
             continue
         # A build script's stdout names its own OUT_DIR (Cargo relocates it).
         same = fa.keys() == fb.keys() and all(
-            fa[k].replace(out_dir_a, b"OUT_DIR") == fb[k].replace(out_dir_b, b"OUT_DIR") for k in fa)
+            scrub(fa[k], ua[key]) == scrub(fb[k], ub[key]) for k in fa)
         res["portable_identical" if same else "portable_differ"].append(key)
     return res
 
