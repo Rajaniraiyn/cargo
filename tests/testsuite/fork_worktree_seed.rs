@@ -8,8 +8,8 @@ use crate::prelude::*;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{Project, git, paths, str};
 
-/// Whether units are seeded on this platform. On Windows every object file
-/// records its own absolute path, so nothing passes the path check (until
+/// Whether libraries are seeded on this platform. On Windows object files
+/// record their own absolute path, so libraries fail the path check (until
 /// `portable-paths`); seeding must then leave the build unchanged.
 const SEEDS: bool = !cfg!(windows);
 
@@ -121,14 +121,15 @@ fn out_dir_of(build: &Path, pkg: &str) -> PathBuf {
 fn worktree_is_seeded_and_fresh() {
     let (p, wt1) = setup();
     if !SEEDS {
-        // Every Windows object names its own path (CodeView `S_OBJNAME`, the
-        // PDB path), so no unit is reusable from another checkout.
+        // Windows objects name their own path (CodeView `S_OBJNAME` with
+        // MSVC, DWARF with windows-gnu), so registry libraries are rejected;
+        // at most some build scripts are seeded (windows-gnu). The build must
+        // be the same as without seeding.
         p.cargo("build -v")
             .cwd(&wt1)
-            .with_stderr_contains(
-                "[NOTE] not seeding: no unit of [..] can be reused ([..]contains a path of the other checkout[..])",
-            )
-            .with_stderr_does_not_contain("[SEEDED][..]")
+            .with_stderr_contains("[..]contains a path of the other checkout[..]")
+            .with_stderr_contains("[COMPILING] leaf v1.0.0")
+            .with_stderr_contains("[COMPILING] gen v1.0.0")
             .run();
         assert_runs(&wt1.join("target/debug"), "2 3", "wt1");
         return;
