@@ -165,8 +165,10 @@ Status: adopted
   no incremental state either), then all dirty ones. Reuse only if strictly
   cheaper; ties keep the original graph. Skipped (reuse) when the reusing plan
   compiles nothing.
-- **Cost:** up to two more fingerprint passes (no rustc) when the reusing
-  plan isn't free.
+- **Cost:** fingerprint passes (no rustc): the original graph is priced
+  first, and if it compiles nothing the probe is skipped (reuse can't be
+  strictly cheaper than nothing), so a no-op `check` costs one extra pass.
+  Otherwise the twins are probed and the reusing plan priced, two more.
 - **Heuristic limits:** counts units, not their size; a unit that has a
   fingerprint but is dirty may still be cheap or expensive to recompile.
 
@@ -249,3 +251,62 @@ Status: adopted as guidance; no automatic RA detection
 - **Revisit when:** RA sends something that tells cargo it's RA (it doesn't
   today; `job-pool` uses `check --message-format=json` as a hint), or when
   `unify` lands (then RA and CLI could resolve one feature set).
+
+## Results (2026-12-06, branch `dev/cross-command`, Linux btrfs, 16 CPUs, `--jobs 4`)
+
+`fork/bench` `cross-command` scenario, fork vs fork-stock (same binary,
+`CARGO_FORK_MODE=stock`). The machine was heavily loaded by other work (load
+average 14–21), so wall times are noisy; unit counts (from the step logs) and
+bytes written are not.
+
+### cargo (1 run)
+
+| Step | fork wall / CPU / written | fork-stock wall / CPU / written | units compiled (fork / stock) |
+|---|---|---|---|
+| check after build | 1.9 s / 0.5 s / 0 MB | 113.8 s / 288.6 s / 463 MB | 0 / 288 |
+| clippy after check | 16.8 s / 21.1 s / 154 MB | 46.8 s / 46.2 s / 149 MB | 11 / 11 |
+| doc --no-deps | 4.3 s / 4.2 s / 42 MB | 16.0 s / 14.6 s / 42 MB | 1 / 1 |
+| test --no-run | 264.6 s / 441.2 s / 3.71 GB | 291.2 s / 462.8 s / 3.65 GB | 21 / 21 |
+| RA-like `check --all-targets` after test | 7.4 s / 3.2 s / 7 MB | 50.0 s / 63.2 s / 345 MB | 1 / 20 |
+| edit leaf, check | 3.95 s / 2.9 s / 6 MB | 0.48 s / 0.47 s / 6 MB | 1 / 1 |
+| check after that build | 1.5 s / 0.8 s / 0 MB | 0.25 s / 0.24 s / 0 MB | 0 / 0 |
+| target dir after check | 2.80 GB | 3.18 GB | |
+| target dir at the end | 6.76 GB | 7.06 GB | |
+
+(The cold `build` step, which this deviation doesn't touch, took 363 s with
+the fork and 139 s with stock only because of the load.) "edit leaf, check"
+is the one-time cost described under "always reuse": the check unit of the
+edited crate was never compiled, because every earlier `check` reused, so it
+compiles from scratch instead of incrementally. Afterwards the check units
+exist and later edits are incremental again.
+
+### ripgrep (run `rg2`, 2 runs)
+
+| Step | fork | fork-stock |
+|---|---|---|
+| `warm`: check after build | 0.12 s / 0.09 s CPU / 0 MB | 11.3 s / 23 s CPU / 53 MB |
+| `concurrent`: after leaf edit | 2.58 s / 6.1 s CPU | 5.41 s / 5.44 s CPU |
+| `cross-command`: check after build | 0.16 s / 0.09 s CPU / 0 MB | 7.36 s / 16.5 s CPU / 53 MB |
+| `cross-command`: RA-like after test | 0.22 s | 3.10 s |
+| `cross-command`: edit leaf, check | 1.82 s / 1.29 s CPU | 0.48 s / 0.37 s CPU |
+| `cross-command`: target after check | 334 MB | 386 MB |
+
+### Overhead
+
+A no-op `check` (all fresh): ripgrep +5 ms (0.035 vs 0.030 s, fork vs
+`CARGO_FORK_DISABLE=cross-command-reuse`, 3 runs each); on cargo the noise
+from the load (0.33–1.3 s for either) hid it. That was before the original
+graph was priced first; since then a no-op `check` skips the probe.
+
+### Matrix after (rustc/rustdoc/clippy-driver calls of the second command)
+
+| Pair | ripgrep stock → fork | cargo stock → fork |
+|---|---|---|
+| build → check | 37 → 0 | 288 → 0 units |
+| build → doc | 37 → 1 | |
+| build → clippy | 37 → 10 (members) | |
+| test → RA `check --all-targets` | 69 → 31 alone (binary before the host-unit fix); 1 → 0 units in the bench sequence (3.1 → 0.2 s) | 20 → 1 units |
+| check → build, test → build, clippy ↔ check | unchanged (already 0 or members only) | unchanged |
+| build → build --release | unchanged (rejected) | unchanged |
+| build → test | unchanged (features → `unify`) | 21 → 21 |
+

@@ -367,6 +367,17 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
     if twins.is_empty() {
         return Ok(None);
     }
+    // Reuse has to be strictly cheaper than the original graph (see below),
+    // so if that compiles nothing, there is nothing to find out: skip the
+    // probe, which costs a fingerprint pass over the twins.
+    let original_cost = match cost(bcx) {
+        Ok((0, 0)) => return Ok(None),
+        Ok(original) => original,
+        Err(e) => {
+            debug!("cross-command: can't price the original graph: {e:?}");
+            return Ok(None);
+        }
+    };
     let original_roots = bcx.roots.clone();
     let original_graph = bcx.unit_graph.clone();
     let scrape = bcx.scrape_units.clone();
@@ -429,13 +440,8 @@ pub fn plan(bcx: &mut BuildContext<'_, '_>, interner: &UnitInterner) -> CargoRes
     let reuse_is_cheaper = match cost(bcx) {
         Ok((0, 0)) => true,
         Ok(reuse) => {
-            let reused_roots = std::mem::replace(&mut bcx.roots, original_roots.clone());
-            let reused_graph = std::mem::replace(&mut bcx.unit_graph, original_graph.clone());
-            let original = cost(bcx);
-            bcx.roots = reused_roots;
-            bcx.unit_graph = reused_graph;
-            debug!("cross-command: (new, dirty) units {reuse:?} reusing, {original:?} not");
-            original.is_ok_and(|original| reuse < original)
+            debug!("cross-command: (new, dirty) units {reuse:?} reusing, {original_cost:?} not");
+            original_cost > reuse
         }
         Err(e) => {
             debug!("cross-command: can't compare plans: {e:?}");
