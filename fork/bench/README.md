@@ -31,6 +31,12 @@ leaves it unset and puts rustup's proxies first on `PATH`, like a user whose
 | `worktrees` | Build N worktrees one after another, then `check` all N at once after an edit |
 | `worktrees-parallel` | Build N fresh worktrees at the same time |
 | `install` | `cargo install` with an empty `CARGO_HOME`, then `--force` |
+| `objcache` | With an empty native object cache: build, then build a new clone, a new target dir and a new worktree. Each step records the cache's hits and misses (`objcache` in the record; meaningful for projects with C, e.g. `ripgrep-pcre2`, `c-heavy`) |
+
+Projects in `projects.toml` may set `features` (passed to build, check, clippy
+and test) and `env` (set for every cargo command). `repo = "local:<dir>"`
+builds a small project kept under `fork/bench/` (committed once into a
+mirror), such as `projects/c-heavy`.
 
 ## Metrics
 
