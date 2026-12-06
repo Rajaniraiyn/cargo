@@ -24,6 +24,10 @@ mod commands;
 use crate::command_prelude::*;
 
 fn main() {
+    // Fork `native-object-cache`: cargo runs as a C compiler shim under a compiler's name.
+    if let Some(code) = cargo::util::objcache::shim_main() {
+        std::process::exit(code);
+    }
     let _guard = setup_logger();
 
     let mut gctx = match GlobalContext::default() {
