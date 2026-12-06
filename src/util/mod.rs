@@ -63,6 +63,7 @@ pub mod logger;
 pub mod machine_message;
 pub mod materialize;
 pub mod network;
+pub mod objcache;
 mod once;
 pub mod open;
 mod progress;
