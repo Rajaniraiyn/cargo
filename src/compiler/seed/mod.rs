@@ -245,10 +245,24 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
         }
     }
     let records = siblings::Records::new(
-        &gctx.cargo_home().as_path_unlocked().join(".fork").join("checkouts"),
+        &gctx
+            .cargo_home()
+            .as_path_unlocked()
+            .join(".fork")
+            .join("checkouts"),
         workspace_identity(bcx),
     );
-    for recorded in records.read() {
+    // Cargo's own testsuite builds many look-alike projects (same names, same
+    // registry packages) side by side; only tests that ask for it see each
+    // other, the way `paths::ancestors` keeps them out of git checkouts.
+    let use_records = gctx.get_env_os("__CARGO_TEST_ROOT").is_none()
+        || gctx.get_env_os("__CARGO_FORK_TEST_RECORDS").is_some();
+    let recorded = if use_records {
+        records.read()
+    } else {
+        Vec::new()
+    };
+    for recorded in recorded {
         let real = canonical(&recorded.ws);
         if real == ours || others.iter().any(|o| canonical(&o.ws) == real) {
             continue;
@@ -265,13 +279,11 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
     }
     // Let later checkouts of this workspace find this one. Only done for a
     // new build directory, so ordinary builds write nothing.
-    if let Err(e) = records.record(ws_root, &build_root) {
+    if use_records && let Err(e) = records.record(ws_root, &build_root) {
         tracing::debug!("could not record this checkout: {e}");
     }
     if others.is_empty() {
-        return Ok(Outcome::Quiet(
-            "no other checkout of this workspace".into(),
-        ));
+        return Ok(Outcome::Quiet("no other checkout of this workspace".into()));
     }
 
     // Where packages from a registry or git live. A unit is only reusable if
