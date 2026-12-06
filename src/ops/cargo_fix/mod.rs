@@ -208,6 +208,7 @@ pub fn fix(
 
     let rustc = ws.gctx().load_global_rustc(Some(&ws))?;
     wrapper.arg(&rustc.path);
+    rustc.apply_extra_env(&mut wrapper);
     // This is calling rustc in cargo fix-proxy-mode, so it also need to retry.
     // The argfile handling are located at `FixArgs::from_args`.
     wrapper.retry_with_argfile(true);

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::BuildOutput;
+use super::build_context::TargetInfo;
 use crate::compiler::unit_dependencies::IsArtifact;
 use crate::compiler::{CompileKind, CompileMode, CompileTarget};
 use crate::util::GlobalContext;
@@ -153,9 +154,13 @@ impl UnitInner {
 
     /// Returns whether compilation of this unit could benefit from splitting metadata
     /// into a .rmeta file.
-    pub fn benefits_from_no_embed_metadata(&self) -> bool {
+    pub fn benefits_from_no_embed_metadata(&self, target_info: &TargetInfo) -> bool {
         matches!(self.mode, CompileMode::Build)
-            && self.target.kind().benefits_from_no_embed_metadata()
+            && matches!(
+                self.target.kind(),
+                TargetKind::Lib(_) | TargetKind::ExampleLib(_)
+            )
+            && target_info.benefits_from_no_embed_metadata(&self.target.rustc_crate_types())
     }
 
     /// Returns whether or not this is a "local" package.

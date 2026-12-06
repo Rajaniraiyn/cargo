@@ -247,6 +247,7 @@ impl<'gctx> Compilation<'gctx> {
         script_metas: Option<&Vec<UnitHash>>,
     ) -> CargoResult<ProcessBuilder> {
         let mut rustdoc = ProcessBuilder::new(&*self.gctx.rustdoc()?);
+        self.gctx.apply_fast_toolchain_env(&mut rustdoc);
         if self.gctx.extra_verbose() {
             rustdoc.display_env_vars();
         }

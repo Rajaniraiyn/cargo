@@ -43,6 +43,10 @@ fn checksum_build_compatible_with_mtime_build() {
 "#]])
         .run();
     p.cargo("check")
+        // On a nightly rustc this run (stable channel) and the others
+        // (masquerading as nightly) differ in `-Zembed-metadata`, which is what
+        // rebuilds here; the fork's `embed-metadata` would make them agree.
+        .env("CARGO_FORK_DISABLE", "embed-metadata")
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
@@ -60,6 +64,7 @@ fn checksum_build_compatible_with_mtime_build() {
 "#]])
         .run();
     p.cargo("check")
+        .env("CARGO_FORK_DISABLE", "embed-metadata")
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
