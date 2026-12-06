@@ -33,6 +33,9 @@ fn release_profile_default() {
         .build();
 
     p.cargo("build --release --verbose")
+        // Fork: `portable-paths` remaps the workspace root by default (it
+        // leaves the build-script environment above alone).
+        .env("CARGO_FORK_DISABLE", "portable-paths")
         .with_stderr_does_not_contain("[..]--remap-path-scope=[..]")
         .with_stderr_does_not_contain("[..]--remap-path-prefix=[..]")
         .run();

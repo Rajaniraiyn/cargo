@@ -149,7 +149,7 @@ fn worktree_is_seeded_and_fresh() {
 [SEEDED] 6 units from [..]wt0 ([..])
 [NOTE] seeded 6 units ([..] files) from [ROOT]/wt0
       1 not seeded: contains a path of the other checkout
-      2 not seeded: workspace or path package
+      2 not seeded: workspace unit with debuginfo (see `portable-debuginfo`)
 ...
 [FRESH] leaf v1.0.0
 [FRESH] gen v1.0.0

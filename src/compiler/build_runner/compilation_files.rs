@@ -801,6 +801,11 @@ fn compute_metadata(
     // with user dependencies.
     unit.is_std.hash(&mut shared_hasher);
 
+    // Fork (`portable-paths`): remapped artifacts differ from plain ones.
+    if crate::compiler::portable_paths::applies(bcx, unit).is_ok() {
+        crate::compiler::portable_paths::METADATA_MARKER.hash(&mut shared_hasher);
+    }
+
     // While we don't hash RUSTFLAGS because it may contain absolute paths that
     // hurts reproducibility, we track whether a unit's RUSTFLAGS is from host
     // config, so that we can generate a different metadata hash for runtime
