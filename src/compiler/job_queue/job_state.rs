@@ -58,6 +58,10 @@ pub struct JobState<'a, 'gctx> {
 
     warning_handling: WarningHandling,
 
+    /// The jobserver this job's token came from, so the job can lend the
+    /// token while it waits on another process (see [`JobState::while_blocked`]).
+    pub(super) jobserver: Option<jobserver::Client>,
+
     // Historical versions of Cargo made use of the `'a` argument here, so to
     // leave the door open to future refactorings keep it here.
     _marker: marker::PhantomData<&'a ()>,
@@ -79,12 +83,40 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
             rmeta_required: Cell::new(rmeta_required),
             lock_manager,
             warning_handling,
+            jobserver: None,
             _marker: marker::PhantomData,
         }
     }
 
+    /// Runs `wait`, a blocking wait on another cargo process (e.g. for a
+    /// build-unit lock), with this job's jobserver token lent back.
+    ///
+    /// With the `job-pool` deviation the lent token returns its machine-wide
+    /// slot to the pool while it sits unused, so a blocked job holds no slot.
+    /// The token is taken back (a blocking wait) before this returns.
+    ///
+    /// Callers must not hold a build unit's *exclusive* lock while calling
+    /// this: re-taking the token can wait for a slot, and exclusive holders
+    /// must never wait (see `fork/design/attempts/job-pool.md`). Wait while
+    /// holding nothing or a shared lock, re-take the token, then try for the
+    /// exclusive lock.
+    pub fn while_blocked<R>(&self, wait: impl FnOnce() -> R) -> CargoResult<R> {
+        let Some(client) = &self.jobserver else {
+            return Ok(wait());
+        };
+        client.release_raw()?;
+        let r = wait();
+        client.acquire_raw()?;
+        Ok(r)
+    }
+
     pub fn running(&self, cmd: &ProcessBuilder) {
         self.messages.push(Message::Run(self.id, cmd.to_string()));
+    }
+
+    /// Prints a `Blocking` status, for a job that waits on another cargo.
+    pub fn blocking(&self, msg: String) {
+        self.messages.push(Message::Blocking(msg));
     }
 
     pub fn stdout(&self, stdout: String) -> CargoResult<()> {

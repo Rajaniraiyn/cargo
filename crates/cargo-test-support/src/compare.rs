@@ -305,6 +305,7 @@ static E2E_LITERAL_REDACTIONS: &[(&str, &str)] = &[
     ("[HELP]", "help:"),
     ("[DOCUMENTING]", " Documenting"),
     ("[SCRAPING]", "    Scraping"),
+    ("[SEEDED]", "      Seeded"),
     ("[FRESH]", "       Fresh"),
     ("[DIRTY]", "       Dirty"),
     ("[LOCKING]", "     Locking"),

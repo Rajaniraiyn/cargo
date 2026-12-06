@@ -125,9 +125,36 @@ use std::path::{Path, PathBuf};
 ///
 /// See module docs for more information.
 pub struct Layout {
+    /// The locking scheme actually in effect. [`LockingMode::Fork`] falls
+    /// back to [`LockingMode::Coarse`] where file locks don't work.
+    locking: LockingMode,
     artifact_dir: Option<ArtifactDirLayout>,
     build_dir: BuildDirLayout,
     _lock: Option<FileLock>,
+}
+
+/// How a command locks the build directory.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LockingMode {
+    /// Stock Cargo: one exclusive lock on the whole build directory.
+    Coarse,
+    /// Upstream's `-Zfine-grain-locking` (see `compiler::locking`).
+    UpstreamFineGrain,
+    /// The fork's per-unit locks (see `compiler::unit_locks`).
+    Fork,
+}
+
+/// How a command locks the artifact directory.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ArtifactDirLock {
+    /// The command writes nothing there (`cargo check`).
+    None,
+    /// The command only uplifts finished artifacts. With per-unit locking it
+    /// shares the directory with other such commands, because uplifting
+    /// replaces each file atomically. Otherwise it is exclusive, as in stock.
+    Uplift,
+    /// The command needs the directory to itself (`cargo doc`, `cargo clean`).
+    Exclusive,
 }
 
 impl Layout {
@@ -141,8 +168,8 @@ impl Layout {
         ws: &Workspace<'_>,
         target: Option<CompileTarget>,
         dest: &str,
-        must_take_artifact_dir_lock: bool,
-        must_take_build_dir_lock_exclusively: bool,
+        artifact_dir_lock: ArtifactDirLock,
+        locking: LockingMode,
     ) -> CargoResult<Layout> {
         let mut root = ws.target_dir();
         let mut build_root = ws.build_dir();
@@ -168,22 +195,61 @@ impl Layout {
         // actual destination (sub)subdirectory.
         paths::create_dir_all(dest.as_path_unlocked())?;
 
+        let mut locking = locking;
         let build_dir_lock = if is_on_nfs_mount(build_root.as_path_unlocked()) {
+            // Stock Cargo takes no lock at all on NFS, where locks are known
+            // to be broken. Per-unit locks can't work there either.
+            if locking == LockingMode::Fork {
+                ws.gctx().shell().verbose(|s| {
+                    s.note(format!(
+                        "{} is on NFS; per-unit locks are off",
+                        build_dest.display()
+                    ))
+                })?;
+                locking = LockingMode::Coarse;
+            }
             None
         } else {
-            if ws.gctx().cli_unstable().fine_grain_locking && !must_take_build_dir_lock_exclusively
-            {
-                Some(build_dest.open_ro_shared_create(
+            match locking {
+                LockingMode::Coarse => Some(build_dest.open_rw_exclusive_create(
                     ".cargo-build-lock",
                     ws.gctx(),
                     "build directory",
-                )?)
-            } else {
-                Some(build_dest.open_rw_exclusive_create(
+                )?),
+                LockingMode::UpstreamFineGrain => Some(build_dest.open_ro_shared_create(
                     ".cargo-build-lock",
                     ws.gctx(),
                     "build directory",
-                )?)
+                )?),
+                LockingMode::Fork => {
+                    let lock = build_dest.open_ro_shared_create(
+                        ".cargo-build-lock",
+                        ws.gctx(),
+                        "build directory",
+                    )?;
+                    let why_not = crate::compiler::unit_locks::why_locks_dont_conflict(lock.path());
+                    if let Some(why_not) = why_not {
+                        // Locks on this filesystem don't exclude each other
+                        // (or aren't supported), so per-unit locks would
+                        // protect nothing. Behave exactly like stock Cargo.
+                        ws.gctx().shell().verbose(|s| {
+                            s.note(format!(
+                                "file locks don't exclude each other in {} ({why_not}); \
+                                 using the whole build directory lock",
+                                build_dest.display()
+                            ))
+                        })?;
+                        drop(lock);
+                        locking = LockingMode::Coarse;
+                        Some(build_dest.open_rw_exclusive_create(
+                            ".cargo-build-lock",
+                            ws.gctx(),
+                            "build directory",
+                        )?)
+                    } else {
+                        Some(lock)
+                    }
+                }
             }
         };
         let build_root = build_root.into_path_unlocked();
@@ -198,12 +264,18 @@ impl Layout {
             Some(dest.open_ro_shared_create(".cargo-lock", ws.gctx(), "artifact directory")?)
         };
 
-        let artifact_dir = if must_take_artifact_dir_lock {
+        let artifact_dir = if artifact_dir_lock != ArtifactDirLock::None {
             // For now we don't do any more finer-grained locking on the artifact
             // directory, so just lock the entire thing for the duration of this
             // compile.
             let artifact_dir_lock = if is_on_nfs_mount(root.as_path_unlocked()) {
                 None
+            } else if artifact_dir_lock == ArtifactDirLock::Uplift && locking == LockingMode::Fork {
+                Some(dest.open_ro_shared_create(
+                    ".cargo-artifact-lock",
+                    ws.gctx(),
+                    "artifact directory",
+                )?)
             } else {
                 Some(dest.open_rw_exclusive_create(
                     ".cargo-artifact-lock",
@@ -224,6 +296,7 @@ impl Layout {
             None
         };
         Ok(Layout {
+            locking,
             artifact_dir,
             build_dir: BuildDirLayout {
                 root: build_root.clone(),
@@ -244,6 +317,11 @@ impl Layout {
         self.build_dir.prepare()?;
 
         Ok(())
+    }
+
+    /// The locking scheme in effect for this layout.
+    pub fn locking(&self) -> LockingMode {
+        self.locking
     }
 
     pub fn artifact_dir(&self) -> Option<&ArtifactDirLayout> {
@@ -343,6 +421,11 @@ impl BuildDirLayout {
     /// Fetch the fingerprint path.
     pub fn fingerprint(&self, pkg_dir: &str) -> PathBuf {
         self.build_unit(pkg_dir).join("fingerprint")
+    }
+    /// Fetch the profile directory that holds `build/` and `incremental/`
+    /// (`/path/to/build-dir/debug`).
+    pub fn dest(&self) -> &Path {
+        self.build.parent().expect("build path has a parent")
     }
     /// Fetch the build path.
     pub fn build(&self) -> &Path {

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::compiler::compilation::{self, UnitOutput};
 use crate::compiler::locking::LockManager;
 use crate::compiler::{self, Unit, UserIntent, artifact};
+use crate::fork::Deviation;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
 use crate::workspace::PackageId;
@@ -21,13 +22,13 @@ use super::RustdocFingerprint;
 use super::custom_build::{self, BuildDeps, BuildScriptOutputs, BuildScripts};
 use super::fingerprint::{Checksum, Fingerprint, StatCache};
 use super::job_queue::JobQueue;
-use super::layout::Layout;
+use super::layout::{ArtifactDirLock, Layout, LockingMode};
 use super::lto::Lto;
 use super::unit_graph::UnitDep;
+use super::unit_locks::UnitLocks;
 use super::unused_deps::UnusedDepState;
 use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileFlavor};
 use crate::context::FingerprintMethod;
-use crate::fork::Deviation;
 
 mod compilation_files;
 use self::compilation_files::CompilationFiles;
@@ -72,6 +73,9 @@ pub struct BuildRunner<'a, 'gctx> {
     pub build_scripts: HashMap<Unit, Arc<BuildScripts>>,
     /// Job server client to manage concurrency with other processes.
     pub jobserver: Client,
+    /// The machine-wide job pool that feeds `jobserver`, if the `job-pool`
+    /// deviation applies. Started by the job queue.
+    pub job_pool: Option<crate::util::job_pool::JobPoolPlan>,
     /// "Primary" packages are the ones the user selected on the command-line
     /// with `-p` flags. If no flags are specified, then it is the defaults
     /// based on the current directory and the default workspace members.
@@ -103,6 +107,16 @@ pub struct BuildRunner<'a, 'gctx> {
 
     /// Manages locks for build units when fine grain locking is enabled.
     pub lock_manager: Arc<LockManager>,
+
+    /// How the build directory is locked, known once the layouts are created.
+    pub locking: LockingMode,
+
+    /// The fork's per-unit locks, when [`LockingMode::Fork`] is in effect.
+    pub unit_locks: Option<Arc<UnitLocks>>,
+
+    /// Use stock's whole-directory lock even if the `locking` deviation is
+    /// on: set when restarting after [`super::unit_locks::Restart`].
+    pub whole_directory_lock: bool,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -124,6 +138,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 client
             }
         };
+        // Background-looking builds: an IDE's `cargo check --message-format=json`.
+        let background_hint = matches!(bcx.build_config.intent, UserIntent::Check { .. })
+            && bcx.build_config.emit_json();
+        let job_pool =
+            crate::util::job_pool::JobPoolPlan::new(bcx.gctx, bcx.jobs(), background_hint)?;
 
         let fork = bcx.gctx.fork()?;
         // An explicit `build.fingerprint` wins; `-Zchecksum-freshness` keeps
@@ -151,6 +170,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             build_scripts: HashMap::default(),
             build_explicit_deps: HashMap::default(),
             jobserver,
+            job_pool,
             primary_packages: HashSet::default(),
             files: None,
             rmeta_required: HashSet::default(),
@@ -159,6 +179,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             failed_scrape_units: Arc::new(Mutex::new(HashSet::default())),
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
+            locking: LockingMode::Coarse,
+            unit_locks: None,
+            whole_directory_lock: false,
         })
     }
 
@@ -200,8 +223,29 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .acquire_package_cache_lock(CacheLockMode::Shared)?;
         let mut queue = JobQueue::new(self.bcx);
         self.lto = super::lto::generate(self.bcx)?;
+        // Must be checked before `prepare_units` creates the build directories.
+        let seed_kinds = super::seed::pending(self.bcx);
         self.prepare_units()?;
+        super::seed::seed(&self, &seed_kinds);
         self.prepare()?;
+        // Fork `locking`: freeze every unit we use before reading anything
+        // about it, like a build script's previous output in `build_map`, or
+        // a fingerprint (see `unit_locks`).
+        if let Some(locks) = &self.unit_locks {
+            let mut units: Vec<_> = self
+                .bcx
+                .unit_graph
+                .keys()
+                .filter(|unit| super::unit_locks::is_snapshotted(unit))
+                .map(|unit| {
+                    let name = format!("`{}` ({})", unit.pkg.name(), self.files().unit_hash(unit));
+                    (self.files().build_unit_lock(unit), name)
+                })
+                .collect();
+            units.sort();
+            locks.lock_all_shared(self.bcx.gctx, units)?;
+        }
+
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();
@@ -228,12 +272,28 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             fingerprint.clear_memoized();
         }
 
+        if let Some(locks) = &self.unit_locks {
+            locks.pause_for_tests(self.bcx.gctx);
+        }
+
         // Now that we've figured out everything that we're going to do, do it!
         let result = queue.execute(&mut self);
         if let Some(stat_cache) = &self.stat_cache {
             stat_cache.save();
         }
-        result?;
+        if let Err(e) = result {
+            if self
+                .unit_locks
+                .as_ref()
+                .is_some_and(|locks| locks.gave_up())
+            {
+                // Whatever else failed will fail again after the restart.
+                return Err(anyhow::Error::new(super::unit_locks::Restart::new(
+                    format!("gave up a lock wait ({e})"),
+                )));
+            }
+            return Err(e);
+        }
 
         // Add `OUT_DIR` to env vars if unit has a build script.
         let units_with_build_script = &self
@@ -443,33 +503,48 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // We try to only lock the artifact-dir if we need to.
         // For example, `cargo check` does not write any files to the artifact-dir so we don't need
         // to lock it.
-        let must_take_artifact_dir_lock = match self.bcx.build_config.intent {
+        let artifact_dir_lock = match self.bcx.build_config.intent {
             UserIntent::Check { .. } => {
                 // Generally cargo check does not need to take the artifact-dir lock but there is
                 // one exception: If check has `--timings` we still need to lock artifact-dir since
                 // we will output the report files.
-                self.bcx.build_config.timing_report
+                if self.bcx.build_config.timing_report {
+                    ArtifactDirLock::Uplift
+                } else {
+                    ArtifactDirLock::None
+                }
             }
-            UserIntent::Build
-            | UserIntent::Test
-            | UserIntent::Doc { .. }
-            | UserIntent::Doctest
-            | UserIntent::Bench => true,
+            UserIntent::Build | UserIntent::Test | UserIntent::Bench => ArtifactDirLock::Uplift,
+            UserIntent::Doc { .. } | UserIntent::Doctest => ArtifactDirLock::Exclusive,
         };
-        let host_layout =
-            Layout::new(self.bcx.ws, None, &dest, must_take_artifact_dir_lock, false)?;
+        let gctx = self.bcx.gctx;
+        let locking = if self.whole_directory_lock {
+            LockingMode::Coarse
+        } else if gctx.fork()?.is_enabled(Deviation::Locking) {
+            LockingMode::Fork
+        } else if gctx.cli_unstable().fine_grain_locking {
+            LockingMode::UpstreamFineGrain
+        } else {
+            LockingMode::Coarse
+        };
+        let host_layout = Layout::new(self.bcx.ws, None, &dest, artifact_dir_lock, locking)?;
+        // Per-unit locking is all or nothing: if the host build directory
+        // can't lock, nothing does.
+        let locking = host_layout.locking();
         let mut targets = HashMap::default();
         for kind in self.bcx.all_kinds.iter() {
             if let CompileKind::Target(target) = *kind {
-                let layout = Layout::new(
-                    self.bcx.ws,
-                    Some(target),
-                    &dest,
-                    must_take_artifact_dir_lock,
-                    false,
-                )?;
+                let layout =
+                    Layout::new(self.bcx.ws, Some(target), &dest, artifact_dir_lock, locking)?;
                 targets.insert(target, layout);
             }
+        }
+        self.locking = locking;
+        if locking == LockingMode::Fork {
+            self.unit_locks = Some(Arc::new(UnitLocks::new(
+                host_layout.build_dir().dest(),
+                self.bcx.gctx,
+            )));
         }
         self.primary_packages
             .extend(self.bcx.roots.iter().map(|u| u.pkg.package_id()));
@@ -513,7 +588,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     continue;
                 }
                 let out_dir = self.files().out_dir(unit);
-                paths::create_dir_all(&out_dir)?;
+                if self.locking == LockingMode::Fork {
+                    super::unit_locks::create_unit_dir_all(&out_dir)?;
+                } else {
+                    paths::create_dir_all(&out_dir)?;
+                }
                 if unit.target.is_dylib() {
                     self.compilation
                         .dylibs_path

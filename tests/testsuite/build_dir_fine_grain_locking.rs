@@ -1280,6 +1280,7 @@ fn artifact_deps() {
         .build();
 
     p.cargo("run")
+        .env("CARGO_FORK_DISABLE", "locking")
         .arg("-Zbindeps")
         .masquerade_as_nightly_cargo(&["bindeps"])
         .enable_mac_dsym()
