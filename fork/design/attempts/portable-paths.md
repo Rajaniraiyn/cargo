@@ -363,3 +363,26 @@ Status: adopted
     then rebuilt with its dependents.
   - **gdb on a seeded copy:** sources resolve to the copy's own files,
     including its generated `OUT_DIR` file.
+
+## Platforms
+
+- **Linux:** everything above was measured and tested here (btrfs, rustc
+  1.100.1, gdb 16).
+- **macOS:** untested.
+  - Dev builds use `split-debuginfo = unpacked`. DWARF stays in the objects
+    inside rlibs (comp dir `.` when remapped), and the linker records
+    absolute OSO paths to this checkout's local build dir in the final
+    binary.
+  - The opt-in therefore remaps on Apple targets despite split debuginfo.
+    lldb resolving `.` against its cwd is expected, not verified.
+- **Windows MSVC:** untested.
+  - Units without debuginfo get the remap.
+  - Whether rlibs are then byte-identical depends on whether `S_OBJNAME` is
+    written without debuginfo. The path search decides either way, which is
+    why the tests don't assert identity on Windows.
+  - With debuginfo, MSVC defaults to `split-debuginfo = packed` (a PDB at
+    link time), and `applies` never remaps those units, even with
+    `portable-debuginfo`. PDB source lookup in Visual Studio and WinDbg
+    expects absolute paths, and this can't be checked here.
+- **windows-gnu:** DWARF, no split debuginfo. It behaves like Linux.
+  Untested.

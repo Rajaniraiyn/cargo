@@ -264,7 +264,15 @@ fn try_seed<'a>(build_runner: &BuildRunner<'a, '_>, kinds: &[CompileKind]) -> Ca
     };
     for recorded in recorded {
         let real = canonical(&recorded.ws);
-        if real == ours || others.iter().any(|o| canonical(&o.ws) == real) {
+        if real == ours {
+            continue;
+        }
+        // A worktree git found already: keep its recorded build root, which
+        // may be a custom target dir the other candidates miss.
+        if let Some(known) = others.iter_mut().find(|o| canonical(&o.ws) == real) {
+            if known.build.is_none() {
+                known.build = Some(recorded.build);
+            }
             continue;
         }
         let checkout = siblings::find(&recorded.ws)
