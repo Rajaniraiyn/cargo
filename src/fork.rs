@@ -117,6 +117,9 @@ deviations! {
     DedupeDeps = "dedupe-deps", OptIn;
     /// Dev builds patch changed functions into the existing binary instead of relinking.
     HotPatch = "hot-patch", OptIn;
+    /// `portable-paths` also for units with debuginfo: debuggers resolve
+    /// workspace sources relative to their working directory.
+    PortableDebuginfo = "portable-debuginfo", OptIn;
 }
 
 impl Deviation {

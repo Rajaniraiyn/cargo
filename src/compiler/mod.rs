@@ -45,6 +45,7 @@ mod locking;
 mod lto;
 mod output_depinfo;
 mod output_sbom;
+pub(crate) mod portable_paths;
 pub mod rustdoc;
 mod seed;
 pub mod standard_lib;
@@ -1512,6 +1513,10 @@ fn build_base_args(
     }
 
     trim_paths_args(cmd, build_runner, unit, &trim_paths)?;
+    // Fork (`portable-paths`): name files relative to the workspace root.
+    if portable_paths::applies(bcx, unit).is_ok() {
+        cmd.args(&portable_paths::remap_args(bcx));
+    }
 
     match compute_cap_lints(bcx, unit) {
         None | Some(CapLints::Warn) => {
