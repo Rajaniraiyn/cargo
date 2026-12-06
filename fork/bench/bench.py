@@ -625,8 +625,8 @@ class Bench:
     def run_edit_patterns(self):
         """Realistic single edits to a crate most of the workspace depends on.
 
-        For each pattern: build (and check) with the edit, then undo it and
-        build again unmeasured. `compiled` in the records counts the packages
+        For each pattern: check, then build, with the edit (each pattern starts
+        from a checked and built base, unmeasured). `compiled` in the records counts the packages
         Cargo compiled, which is what `early-cutoff` reduces.
         """
         d = self.scenario_dir("edit-patterns")
@@ -640,12 +640,14 @@ class Bench:
         for i, (name, setup, edit) in enumerate(EDIT_PATTERNS):
             base = original + setup
             core.write_text(base)
-            for command in ("build", "check"):
+            # `check` first, so that `cross-command-reuse` (check after build
+            # uses the build units) doesn't hide what `check` compiles.
+            for command in ("check", "build"):
                 sh(self.cargo, command, cwd=src, env=self.env(home))
             edited = edit(base)
             assert edited != base, name
             core.write_text(edited)
-            for command in ("build", "check"):
+            for command in ("check", "build"):
                 self.step(sc, f"{name}: {command}", cmd(f"p{i}-{command}", command), home)
             core.write_text(base)
         core.write_text(original)
