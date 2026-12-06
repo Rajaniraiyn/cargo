@@ -122,11 +122,95 @@ Status: measurement (no code)
   using `__DATE__`/`__TIME__` (unless `SOURCE_DATE_EPOCH` is set), assembly
   that has `.incbin`/`.include`, `.s` files (gcc writes no depfile for them),
   failed compiles, non-UTF-8 output.
-- **Known gap (same as ccache's direct/depend modes):** a header *newly
-  created* earlier in the include path, shadowing one the manifest lists, is
-  not noticed. Registry crates' `OUT_DIR` headers come from the same build
-  script, so this needs a build script that writes different file *sets*
-  with the same inputs.
+- **Known gap (same as ccache's direct/depend modes), closed below:** a
+  header *newly created* earlier in the include path, shadowing one the
+  manifest lists, was not noticed.
+
+### Negative probes for shadowing headers (2026-12-06)
+
+The shadowing gap made a stale hit possible, which a default-tier deviation
+can't allow. Fix: each entry also lists paths that didn't exist when it was
+stored and would have shadowed a header; a hit stats them and misses if
+any exists now.
+
+- **First attempt, inferring spellings from the depfile (rejected).** For
+  every listed header, every search directory and every includer directory
+  it lies under gave a candidate spelling. Probes went into every includer
+  directory and every explicit directory before it. Two failures:
+  - Cost: aws-lc's `bcm.c` (a unity file with 576 dependencies across ~60
+    directories) needed **91,377 probes, 115 ms per hit**. A quadratic
+    redundancy filter also made the miss take minutes; I caught it as a hung
+    shim in the c-heavy run.
+  - Correctness: the depfile doesn't list what `__has_include` tested and
+    didn't find. It also says nothing about `#include_next`.
+- **Adopted: replay the include search.** On a miss the shim reads every
+  file the compile read, after blanking comments and skipping
+  string/char literals. It collects `#include`, `#include_next`, `#import`
+  and `__has_include(_next)`, whether active or not. For each it walks the
+  compiler's search order and records every non-existing path tried before
+  the first match:
+  - gcc/clang: the includer's directory and `-iquote` for `"..."`, then
+    `-I`, `-isystem`, the compiler's own dirs, `-idirafter`, frameworks.
+  - MSVC: every includer directory, then `/I`, `/external:I`, `INCLUDE`.
+  - `#include_next` probes every place.
+  - `-include`/`--include`/`/FI` are looked up from the working directory.
+  - gcc's implicit `<stdc-predef.h>` is included in the walk.
+
+  The compiler's own directories come from `cc -x <lang> -E -dM -v -`, run
+  once per compiler, language, dir-affecting options and env, and cached in
+  `v1/c/dirs-*`. Those dirs are never probed; that is the accepted gap, as
+  the brief allowed. The missing paths are compressed: a missing directory
+  shared by several (`include/bits` for all of `bits/*.h`) becomes one probe.
+  A single path is probed itself, so an unrelated new file nearby doesn't
+  cause a miss.
+- **Not stored when the model can't explain the compile.**
+  - A listed header that no directive leads to.
+  - A search whose first match wasn't read while a later match was.
+  - A file the search finds that appeared during the compile (mtime or
+    ctime ≥ start).
+  - An include of a function-like macro outside an `#ifdef X` whose `X` is
+    defined nowhere.
+  - An object-like macro defined as something other than a header name.
+  - Unmodelled include options: `-I-`, `-iprefix`, `-iwithprefix`,
+    `-iframework`, `-F`, `-ivfsoverlay`, `--embed-dir`, sysroot-relative
+    `=dir`.
+
+  Includes of a macro are resolved through every `#define` of it in the
+  files read plus `-D`/`/D`. A macro defined nowhere can't have been used:
+  the compiler rejects such an include.
+- **Edge cases found on c-heavy, in the order they came up:**
+  - A comment line starting `#include's ...` (gcc `stddef.h`): fixed by
+    blanking comments.
+  - aws-lc's `#include MLD_CONFIG_FILE` (inactive): resolved through
+    definitions.
+  - `/usr/include/stdc-predef.h` unexplained (gcc's implicit preinclude):
+    94 TUs weren't stored until it was modelled.
+  - aws-lc `.S` passing `--include=<file>`, which broke the dirs probe: 72
+    TUs weren't stored until it was parsed.
+  - sqlite's `# include INC_STRINGIFY(SQLITE_CUSTOM_INCLUDE)` inside
+    `#ifdef SQLITE_CUSTOM_INCLUDE`: skipped because the guard is defined
+    nowhere. The compiler's predefined macros (`-dM`) count as defined, and
+    for MSVC, where they're unknown, the guard rule is off.
+- **Result** (c-heavy, `-j4`, warm cache, new target dir; release build of
+  the fork):
+  - Hits are unchanged: 533 of 684 compiles, 680 stored.
+  - **143 probes per hit on average** (median 141, max 396). That costs
+    **0.20–0.23 ms per hit** (median 0.24 ms), or 6–7% of the shim's hit time
+    (median 2.5–3 ms), and 0.11–0.12 CPU-s for the whole build.
+  - `bcm.c`: 173 probes, 0.12 ms.
+  - Tests:
+    - a new header in an earlier `-I` dir misses and compiles it;
+    - a `""` include next to the source misses;
+    - an unrelated new file keeps hitting;
+    - with the real cc, a `stddef.h` dropped into the package's `include`
+      misses.
+- **Remaining gaps.**
+  - New files in the compiler's own directories.
+  - Conditional evaluation is not modelled: inactive directives only add
+    probes.
+  - `#include` spelled across a backslash-newline isn't recognized; the
+    header it names then has no directive, so the compile isn't stored.
+  - MSVC and macOS frameworks are untested.
 
 ## Sharing between checkouts
 
@@ -254,6 +338,19 @@ a new worktree of A. The noise is large (one identical `fork-noc` build took
   headers). Better done through `trim-paths`/`portable-paths`, whose remap
   flags cc ≥ 1.2 already passes; the cache then shares those objects
   automatically.
+  - **Checked after portable-paths (PR #9) merged (2026-12-06):** not yet.
+    portable-paths only adds `--remap-path-prefix` to rustc. Build scripts
+    still get `CARGO_TRIM_PATHS_SCOPE=none` and an empty
+    `CARGO_TRIM_PATHS_REMAP` unless the profile sets `trim-paths`
+    (`custom_build.rs`; `trim-paths` is nightly-only), so cc 1.13 adds no
+    `-fdebug-prefix-map`. On the c-heavy re-run after the merge, the 150
+    libgit2-sys objects still missed in a new target dir. With a remap the
+    objects would stop naming the build dir, so the pin wouldn't apply. The
+    `-fdebug-prefix-map=<build dir>=…` argument normalizes through the
+    `build` base, so these objects would then hit. Open item: have
+    portable-paths pass the build-dir remap to build scripts (it changes
+    debug paths in C objects, so it's the same debuginfo trade-off as
+    `portable-debuginfo`).
 - **`-MMD`** (make/autotools, openssl-src): needs a preprocessor run on a
   miss to learn system headers (ccache direct mode), or deriving `-MMD`
   output from `-MD`. Passed through for now.
