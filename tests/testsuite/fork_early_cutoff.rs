@@ -392,3 +392,27 @@ fn cut_off_unit_replays_warnings() {
 "#]])
         .run();
 }
+
+#[cargo_test]
+fn binary_above_cut_off_units_is_fresh_next_time() {
+    // A cut-off unit's timestamp moves to "now", and a binary linked right
+    // after must still be newer, or every later build relinks it.
+    let p = chain(Some(r#"println!("cargo::rustc-cfg=leaf_cfg");"#));
+    p.change_file("src/main.rs", "fn main() { println!(\"{}\", top::top()); }");
+    p.cargo("build").env("EC_FLAVOR", "a").run();
+    p.cargo("build").env("EC_FLAVOR", "b").run();
+    p.cargo("build")
+        .env("EC_FLAVOR", "b")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+    p.cargo("run")
+        .env("EC_FLAVOR", "b")
+        .with_stdout_data(str![[r#"
+43
+
+"#]])
+        .run();
+}

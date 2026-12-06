@@ -246,6 +246,9 @@ fn compile<'gctx>(
         // builds it first (fork `locking` deviation).
         let mut reuse = None;
         let mut script_output = None;
+        // Fork `early-cutoff`: the check run before the job starts, and the
+        // work it does instead if the unit needn't be compiled.
+        let mut cutoff = None;
         let mut job = if unit.mode.is_run_custom_build() {
             let (job, fresh, output) = custom_build::prepare(build_runner, unit)?;
             reuse = Some(fresh);
@@ -328,7 +331,7 @@ fn compile<'gctx>(
                     )
                     .then(link_targets(build_runner, unit, true)?)
                     .then(early_cutoff::finish_cutoff(build_runner, unit));
-                    job.set_cutoff(plan.probe(), fresh);
+                    cutoff = Some((plan.probe(), fresh));
                 }
             }
 
@@ -344,6 +347,15 @@ fn compile<'gctx>(
         {
             let path = build_runner.files().build_unit_lock(unit);
             let stamp = locks.record_dirty(&path)?;
+            if let Some((probe, fresh)) = cutoff.take() {
+                cutoff = Some(early_cutoff::with_claim(
+                    Arc::clone(&locks),
+                    path.clone(),
+                    stamp.clone(),
+                    probe,
+                    fresh,
+                ));
+            }
             let reusable = fingerprint::built_as_planned(build_runner, unit, script_output)?;
             // What `fingerprint::prepare_target` does for stock Cargo while
             // planning, done here once the unit is ours alone.
@@ -361,6 +373,10 @@ fn compile<'gctx>(
                 });
                 locks.wrap(path, stamp, reusable, build, reuse)
             });
+        }
+
+        if let Some((probe, fresh)) = cutoff {
+            job.set_cutoff(probe, fresh);
         }
 
         if upstream_fine_grain && job.freshness().is_dirty() {

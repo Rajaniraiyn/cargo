@@ -1971,8 +1971,11 @@ pub fn cutoff_bookkeeping(
     let lean = build_runner.lean_writes;
     move || {
         write_fingerprint(&loc, &fingerprint, lean)?;
-        filetime::set_file_mtime(&timestamp, FileTime::now())
-            .with_context(|| format!("failed to set mtime of {}", timestamp.display()))?;
+        // Rewritten rather than given `FileTime::now()`: the kernel stamps
+        // files from a coarser clock, so an explicit "now" can be later than
+        // the timestamp of a dependent that starts right after.
+        let contents = paths::read_bytes(&timestamp)?;
+        paths::write(&timestamp, contents)?;
         Ok(())
     }
 }

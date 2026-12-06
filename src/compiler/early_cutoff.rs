@@ -346,30 +346,53 @@ impl Plan {
 
 /// Work done instead of compiling a unit that was cut off, after it has
 /// replayed its diagnostics and uplifted its artifacts like a fresh unit:
-/// see [`fingerprint::cutoff_bookkeeping`].
+/// see [`fingerprint::cutoff_bookkeeping`]. Only bookkeeping for the next
+/// build, so failing never fails this one.
 pub fn finish_cutoff(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Work {
     let bookkeeping = fingerprint::cutoff_bookkeeping(build_runner, unit);
-    let locks = build_runner
-        .unit_locks
-        .clone()
-        .filter(|_| unit_locks::is_single_flight(unit));
-    let lock_path = build_runner.files().build_unit_lock(unit);
     Work::new(move |_| {
-        // The unit is ours only shared (it was planned, not built): write
-        // under a momentary exclusive lock, or not at all. Either way this is
-        // bookkeeping for the next build, so it never fails this one.
-        let result = match locks {
-            Some(locks) => locks
-                .try_rewrite_now(&lock_path, bookkeeping)
-                .map(|r| r.unwrap_or(Ok(()))),
-            None => Ok(bookkeeping()),
-        };
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) | Err(e) => debug!("early cutoff: bookkeeping failed: {e:#}"),
+        if let Err(e) = bookkeeping() {
+            debug!("early cutoff: bookkeeping failed: {e:#}");
         }
         Ok(())
     })
+}
+
+/// Fork `locking`: a dirty unit isn't locked once planned (see
+/// [`unit_locks::UnitLocks::record_dirty`]), so before it is cut off, the
+/// probe claims it exclusively, and only if nobody touched it since
+/// planning; the cut-off work then gives it back as a fresh unit holds it.
+pub fn with_claim(
+    locks: Arc<unit_locks::UnitLocks>,
+    path: PathBuf,
+    stamp: Vec<u8>,
+    probe: Box<dyn FnOnce(&mut BuildRunner<'_, '_>, &Unit) -> bool + Send>,
+    fresh: Work,
+) -> (
+    Box<dyn FnOnce(&mut BuildRunner<'_, '_>, &Unit) -> bool + Send>,
+    Work,
+) {
+    let claim_locks = Arc::clone(&locks);
+    let claim_path = path.clone();
+    let probe = Box::new(move |build_runner: &mut BuildRunner<'_, '_>, unit: &Unit| {
+        match claim_locks.try_claim(&claim_path, &stamp) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                debug!("early cutoff: can't claim {}: {e:#}", unit.pkg);
+                return false;
+            }
+        }
+        if probe(build_runner, unit) {
+            return true;
+        }
+        if let Err(e) = claim_locks.abandon_claim(&claim_path) {
+            debug!("early cutoff: can't release {}: {e:#}", unit.pkg);
+        }
+        false
+    });
+    let fresh = fresh.then(Work::new(move |_| locks.release_claim(&path)));
+    (probe, fresh)
 }
 
 #[cfg(test)]
