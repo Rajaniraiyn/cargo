@@ -163,7 +163,7 @@ Status: partial (accepted limitation)
 
 ## Windows: path check by byte search (2026-12-06, CI, partial)
 
-Status: partial (nothing is seeded on Windows; correct, no gain)
+Status: partial (on Windows no library is seeded; correct, little gain)
 
 - **What happened:** the first CI run seeded on Windows only from *linked*
   worktrees, never from the main one. Git writes linked worktree paths with
@@ -179,8 +179,10 @@ Status: partial (nothing is seeded on Windows; correct, no gain)
   dir; windows-gnu objects name it in DWARF. Every registry rlib therefore
   names the other checkout's build dir. These are debug-only paths, but the
   check can't tell them apart from paths that matter, and the policy is to be
-  conservative. The tests expect no seeding there, and the build to be
-  unchanged.
+  conservative. On windows-gnu the build scripts (compile and run) still
+  pass and are seeded; on MSVC their executables carry the PDB path, so
+  nothing is. The tests expect libraries to be rebuilt there, and the build
+  to be unchanged.
 - **Revisit when:** `portable-paths` remaps the build dir; or with a Windows
   allowance for `S_OBJNAME` (harmless: debuggers use the PDB built at link
   time here) if measured to be the only path left.
