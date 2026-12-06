@@ -662,6 +662,9 @@ fn bust_patched_dep() {
 
     p.change_file("reg1new/src/lib.rs", "// modified");
 
+    // Fork `early-cutoff`: `registry2` uses nothing from `registry1`, so its
+    // metadata doesn't refer to it and is the same after the rebuild; `foo`
+    // isn't recompiled.
     p.cargo("build -v")
         .env("CARGO_BUILD_FINGERPRINT", "content")
         .with_stderr_data(str![[r#"
@@ -671,9 +674,7 @@ fn bust_patched_dep() {
 [DIRTY] registry2 v0.1.0: the dependency `registry1` was rebuilt
 [COMPILING] registry2 v0.1.0
 [RUNNING] `rustc --crate-name registry2 [..]
-[DIRTY] foo v0.0.1 ([ROOT]/foo): the dependency `registry2` was rebuilt
-[COMPILING] foo v0.0.1 ([ROOT]/foo)
-[RUNNING] `rustc --crate-name foo [..]
+[FRESH] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
@@ -1437,7 +1438,8 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
     p.change_file("touch-me", "oops");
 
     // Fork: `rerun-if-changed` is compared by content too.
-    // The first one is expected to rerun build script
+    // The first one is expected to rerun build script. Its output is the
+    // same, so (fork `early-cutoff`) the library isn't recompiled.
     p.cargo("check -v")
         .env("CARGO_BUILD_FINGERPRINT", "content")
         .env("CARGO_INCREMENTAL", "1")
@@ -1445,7 +1447,6 @@ fn incremental_build_script_execution_got_new_mtime_and_cargo_check() {
 [DIRTY] foo v0.0.1 ([ROOT]/foo): file size changed (0 != 4) for `touch-me`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
-[RUNNING] `rustc --crate-name foo [..]`
 [FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])

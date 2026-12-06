@@ -395,7 +395,12 @@ fn planning_leaves_units_in_use_alone() {
         .file("src/lib.rs", "")
         .file(
             "build.rs",
-            r#"fn main() { println!("cargo::rerun-if-env-changed=FOO"); }"#,
+            // The output depends on FOO, so that `x` is recompiled (fork
+            // `early-cutoff` skips that when the output is the same).
+            r#"fn main() {
+                println!("cargo::rerun-if-env-changed=FOO");
+                println!("cargo::rustc-env=FOO_SEEN={}", std::env::var("FOO").unwrap());
+            }"#,
         )
         .build();
     p.cargo("check").env("FOO", "1").run();
