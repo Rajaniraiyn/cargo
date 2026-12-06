@@ -13,6 +13,10 @@ use cargo_test_support::{Project, ProjectBuilder, fork_stock_mode, git, paths, p
 /// Not checked on Windows: MSVC objects may record their own path (CodeView
 /// `S_OBJNAME`) even without debuginfo, which seeding then rejects.
 const IDENTICAL: bool = !cfg!(windows);
+/// Linked outputs (bins, dylibs, proc macros) are identical across checkouts
+/// too, except on macOS: ld64 records absolute paths of the objects it links
+/// (debug map, and in proc-macro dylibs), so seeding rightly refuses them.
+const LINKED_IDENTICAL: bool = IDENTICAL && !cfg!(target_os = "macos");
 
 /// Lets this test's checkouts find each other through `CARGO_HOME` (off in
 /// the testsuite, whose projects look alike).
@@ -429,7 +433,7 @@ fn dev_workspace_units_are_seeded_between_worktrees_with_opt_in() {
     build
         .cwd(&wt1)
         .env("CARGO_FORK_ENABLE", "portable-debuginfo");
-    if IDENTICAL {
+    if LINKED_IDENTICAL {
         build
             .with_stderr_contains("[SEEDED] [..] units from ../wt0 ([..])")
             .with_stderr_contains("[FRESH] lib1 v0.5.0 ([ROOT]/wt1/lib1)")
@@ -516,7 +520,7 @@ fn proc_macro_including_generated_code_needs_the_build_dir_in_the_workspace() {
     a.cargo("build --release").env(RECORDS, "1").run();
     let mut build = b.cargo("build --release -v");
     build.env(RECORDS, "1");
-    if IDENTICAL {
+    if LINKED_IDENTICAL {
         build
             .with_stderr_contains("[FRESH] genmac v1.0.0")
             .with_stderr_does_not_contain("[COMPILING] genmac[..]");

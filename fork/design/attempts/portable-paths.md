@@ -157,7 +157,7 @@ stay the same.
 | Same, for path dependencies outside the workspace | absolute path hashed | yes (different dirs) | — | not handled: such units and their dependents are rebuilt |
 | `-L`, `--extern`, `--out-dir` (absolute build-dir paths) | rustc command line only | no effect on artifacts (measured) | — | — |
 | Split debuginfo (`.dwo` names, ELF) | `DW_AT_GNU_dwo_name` absolute in the build dir | yes | would be relative to rustc's cwd, which is wrong for registry units | not remapped when split debuginfo is on (non-Apple) |
-| macOS `unpacked` debuginfo | the linker writes OSO paths (absolute, local build dir) into the final binary; DWARF stays in the objects | — | objects get comp_dir `.` | untested (no macOS here) |
+| macOS `unpacked` debuginfo | the linker writes OSO paths (absolute, local build dir) into the final binary; DWARF stays in the objects | — | objects get comp_dir `.` | CI (macOS aarch64): seeding refuses linked outputs (dev bins, proc-macro dylibs) because they name the other checkout; libraries are seeded |
 | MSVC CodeView `S_OBJNAME`, PDB path | object and PDB paths in the build dir | yes | unknown whether rustc remaps `S_OBJNAME`; the PDB path comes from the linker | untested (no Windows here); the path search keeps it safe |
 | Proc-macro dylibs | built without debuginfo in dev (`build-override`); compressed rmeta | no workspace path left once remapped | identical | remapped by default |
 | Final binaries | DWARF of every crate linked in | yes | identical with `portable-debuginfo` | default: dev binaries keep absolute paths |
@@ -436,7 +436,7 @@ runs. The fork's default tier differs in 62 of them, as intended:
 
 - **Linux:** everything above was measured and tested here (btrfs, rustc
   1.100.1, gdb 16).
-- **macOS:** untested.
+- **macOS:** first CI run (aarch64, 2026-12-07). Libraries are seeded; linked outputs (dev bins, proc-macro dylibs) are not, because ld64 records absolute object paths, and the seeding check correctly refuses them. Tests expect this (`LINKED_IDENTICAL`). Making them portable would need `-Wl,-oso_prefix` (ld64 ≥ 609) for the debug map, plus finding what the release dylibs name; not done.
   - Dev builds use `split-debuginfo = unpacked`. DWARF stays in the objects
     inside rlibs (comp dir `.` when remapped), and the linker records
     absolute OSO paths to this checkout's local build dir in the final
