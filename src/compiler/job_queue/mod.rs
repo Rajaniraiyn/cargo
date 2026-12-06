@@ -629,7 +629,10 @@ impl<'gctx> DrainState<'gctx> {
         // remove items from its end to schedule the highest priority items
         // sooner.
         while self.has_extra_tokens() && !self.pending_queue.is_empty() {
-            let (unit, job, _) = self.pending_queue.pop().unwrap();
+            let (unit, mut job, _) = self.pending_queue.pop().unwrap();
+            // Fork `early-cutoff`: the dependencies are done; maybe their
+            // outputs are what this unit was built against.
+            job.resolve_cutoff(build_runner, &unit);
             *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
             // Print out some nice progress information.
             // NOTE: An error here will drop the job without starting it.

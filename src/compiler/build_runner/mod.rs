@@ -64,6 +64,9 @@ pub struct BuildRunner<'a, 'gctx> {
     pub stat_cache: Option<Arc<StatCache>>,
     /// Fork (`lean-writes`): don't rewrite files whose content is unchanged.
     pub lean_writes: bool,
+    /// Fork (`early-cutoff`): digests of dependency outputs, when units whose
+    /// dependencies' outputs didn't change are cut off.
+    pub early_cutoff: Option<Arc<crate::compiler::early_cutoff::DigestCache>>,
     /// A set used to track which units have been compiled.
     /// A unit may appear in the job graph multiple times as a dependency of
     /// multiple packages, but it only needs to run once.
@@ -163,12 +166,16 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             Arc::new(StatCache::new(path.join(".fork-stat-cache")))
         });
         let lean_writes = fork.is_enabled(Deviation::LeanWrites);
+        let early_cutoff = fork
+            .is_enabled(Deviation::EarlyCutoff)
+            .then(|| Arc::new(crate::compiler::early_cutoff::DigestCache::default()));
 
         Ok(Self {
             bcx,
             fork_content,
             stat_cache,
             lean_writes,
+            early_cutoff,
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
             fingerprints: HashMap::default(),
