@@ -168,20 +168,23 @@ fn remaps_units_without_debuginfo() {
         )
         .run();
     // In the dev profile only units without debuginfo: build scripts (and
-    // proc macros), and `check`.
-    a.cargo("build -v").env(RECORDS, "1")
-        .with_stderr_contains(
-            "[RUNNING] `rustc --crate-name build_script_build [..]--remap-path-prefix=[ROOT]/a=.[..]",
-        )
-        .with_stderr_line_without(
-            &["[RUNNING] `rustc --crate-name lib1 "],
-            &["--remap-path-prefix"],
-        )
-        .run();
+    // proc macros), and `check` (first: after a build,
+    // `cross-command-reuse` would use the build's units).
     a.cargo("check -v")
         .env(RECORDS, "1")
         .with_stderr_contains(
             "[RUNNING] `rustc --crate-name lib1 [..]--remap-path-prefix=[ROOT]/a=.[..]",
+        )
+        .with_stderr_contains(
+            "[RUNNING] `rustc --crate-name build_script_build [..]--remap-path-prefix=[ROOT]/a=.[..]",
+        )
+        .run();
+    // The build script built for `check` is the same unit as for `build`.
+    a.cargo("build -v")
+        .env(RECORDS, "1")
+        .with_stderr_line_without(
+            &["[RUNNING] `rustc --crate-name lib1 "],
+            &["--remap-path-prefix"],
         )
         .run();
     assert_eq!(run(&a, "release"), "42 lib1/src/lib.rs\n");
