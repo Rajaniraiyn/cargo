@@ -6,8 +6,13 @@
 //! what it produced. Every failure of the cache itself falls back to running
 //! the compiler, so the build sees exactly what it would have seen without
 //! the cache, apart from timing.
+//!
+//! The shim runs before (and instead of) cargo proper, with no
+//! `GlobalContext`, so it reads the environment and prints its few messages
+//! directly.
+#![allow(clippy::disallowed_methods, clippy::print_stderr)]
 
-use std::collections::HashMap;
+use cargo_util::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal, Write};

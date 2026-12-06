@@ -452,7 +452,10 @@ fn working_directory_through_a_symlink() {
         .run();
     assert_eq!(cc.compiles(), 1);
     let obj = fs::read_to_string(find_object(&a.root().join("t2"))).unwrap();
-    assert!(obj.contains(&format!("DIR {}", a.root().display())), "{obj}");
+    assert!(
+        obj.contains(&format!("DIR {}", a.root().display())),
+        "{obj}"
+    );
 }
 
 #[cargo_test]
