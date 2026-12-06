@@ -26,3 +26,19 @@ rev = "0.117.0"
 old_rev = "0.116.0"
 leaf = "src/main.rs"
 core = "crates/nu-protocol/src/lib.rs"
+
+[ripgrep-pcre2]  # ripgrep with its C dependency: pcre2-sys compiles 30 C files on the critical path
+repo = "https://github.com/BurntSushi/ripgrep"
+rev = "16.0.0"
+old_rev = "15.2.0"
+leaf = "crates/core/main.rs"
+core = "crates/matcher/src/lib.rs"
+features = "pcre2"
+env = { PCRE2_SYS_STATIC = "1" }  # build the bundled PCRE2 even if the system has one
+
+[c-heavy]  # ~700 C compiles: aws-lc-sys, vendored libgit2, bundled sqlite, zstd-sys, ring
+repo = "local:projects/c-heavy"
+rev = "HEAD"
+old_rev = "HEAD"
+leaf = "src/main.rs"
+core = "src/main.rs"

@@ -474,6 +474,8 @@ fn build_work(
     }
     cmd.env("CARGO_ENCODED_RUSTFLAGS", unit.rustflags.join("\x1f"));
     cmd.env_remove("RUSTFLAGS");
+    // Fork `native-object-cache`: C/C++ compiles go through the object cache.
+    crate::util::objcache::configure_build_script(build_runner, unit, &mut cmd)?;
 
     if build_runner.bcx.ws.gctx().extra_verbose() {
         cmd.display_env_vars();
