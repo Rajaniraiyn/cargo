@@ -180,8 +180,8 @@ impl Records {
         checkouts.retain(|r| r != &new);
         checkouts.insert(0, new);
         checkouts.truncate(MAX_RECORDED);
-        let data = serde_json::to_vec(&RecordFile { v: 1, checkouts })
-            .map_err(std::io::Error::other)?;
+        let data =
+            serde_json::to_vec(&RecordFile { v: 1, checkouts }).map_err(std::io::Error::other)?;
         let dir = self.file.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let tmp = dir.join(format!(".{}.tmp", std::process::id()));
