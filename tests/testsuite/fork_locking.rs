@@ -7,7 +7,7 @@ use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::prelude::*;
-use cargo_test_support::{Project, execs, project, retry};
+use cargo_test_support::{Project, execs, fork_stock_mode, project, retry};
 
 /// Waits for `child`, killing it and failing the test if it takes longer than
 /// `limit` (a hang is what a deadlock looks like).
@@ -172,6 +172,10 @@ fn basic_manifest_with_build(name: &str) -> String {
 /// instead of waiting for its lock on the whole build directory.
 #[cargo_test]
 fn commands_run_while_another_builds() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `locking` deviation, which stock mode turns off");
+        return;
+    }
     let p = blocking_dev_dep_project();
     let tests = spawn(&p, "test --no-run", &[]);
     retry(100, || {
@@ -220,6 +224,10 @@ fn stock_mode_locks_the_whole_build_directory() {
 /// waits for it and reuses it, including a build script run.
 #[cargo_test]
 fn single_flight() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `locking` deviation, which stock mode turns off");
+        return;
+    }
     let ready = cargo_test_support::paths::root().join("ready");
     let started = cargo_test_support::paths::root().join("started");
     let runs = cargo_test_support::paths::root().join("runs");
@@ -292,6 +300,10 @@ fn single_flight() {
 /// have run it.
 #[cargo_test]
 fn crossed_rebuilds_both_succeed() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `locking` deviation, which stock mode turns off");
+        return;
+    }
     let script = r#"
         fn main() {
             println!("cargo::rerun-if-env-changed=FOO");
@@ -330,6 +342,7 @@ fn crossed_rebuilds_both_succeed() {
         .build();
 
     let mut total_restarts = 0;
+    let mut last = String::new();
     for _ in 0..3 {
         // `x` is built for FOO=1, `y` for FOO=2.
         p.cargo("check -p x").env("FOO", "1").run();
@@ -340,8 +353,9 @@ fn crossed_rebuilds_both_succeed() {
             ("__CARGO_FORK_LOCK_GRACE_MS", "1000"),
             ("__CARGO_TEST_FORK_LOCK_PAUSE_MS", "3000"),
         ];
-        let a = spawn(&p, "check", &[("FOO", "1"), env[0], env[1]]);
-        let b = spawn(&p, "check", &[("FOO", "2"), env[0], env[1]]);
+        // `-v` says why, if a command doesn't use per-unit locks.
+        let a = spawn(&p, "check -v", &[("FOO", "1"), env[0], env[1]]);
+        let b = spawn(&p, "check -v", &[("FOO", "2"), env[0], env[1]]);
         let a = wait_or_kill(a, Duration::from_secs(120), "cargo check (a)");
         let b = wait_or_kill(b, Duration::from_secs(120), "cargo check (b)");
         for (name, out) in [("a", &a), ("b", &b)] {
@@ -358,8 +372,12 @@ fn crossed_rebuilds_both_succeed() {
             .count();
         assert!(restarts <= 1, "a:\n{}\nb:\n{}", stderr(&a), stderr(&b));
         total_restarts += restarts;
+        last = format!("a:\n{}\nb:\n{}", stderr(&a), stderr(&b));
     }
-    assert!(total_restarts > 0, "the rebuilds never crossed");
+    assert!(
+        total_restarts > 0,
+        "the rebuilds never crossed; last round:\n{last}"
+    );
 }
 
 /// A command that plans to rebuild a unit must not touch it while it only
@@ -368,6 +386,10 @@ fn crossed_rebuilds_both_succeed() {
 /// it as dirty and rebuild it too.
 #[cargo_test]
 fn planning_leaves_units_in_use_alone() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `locking` deviation, which stock mode turns off");
+        return;
+    }
     let p = project()
         .file("Cargo.toml", &basic_manifest_with_build("x"))
         .file("src/lib.rs", "")

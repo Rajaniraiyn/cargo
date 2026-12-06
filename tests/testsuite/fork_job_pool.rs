@@ -7,7 +7,7 @@ use std::process::Command;
 
 use crate::prelude::*;
 use crate::utils::cargo_exe;
-use cargo_test_support::{Project, paths, project, str};
+use cargo_test_support::{Project, fork_stock_mode, paths, project, str};
 
 /// A build script that records how many copies of itself run at once.
 ///
@@ -107,6 +107,10 @@ fn pool_dir() -> PathBuf {
 
 #[cargo_test]
 fn pool_limits_concurrency() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `job-pool` deviation, which stock mode turns off");
+        return;
+    }
     let p = counting_project("foo");
     let dir = counter_dir();
     p.cargo("build -j4")
@@ -179,6 +183,10 @@ fn background_leaves_reserve_for_foreground() {
 
 #[cargo_test]
 fn ide_check_is_background() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `job-pool` deviation, which stock mode turns off");
+        return;
+    }
     let p = counting_project("foo");
     let dir = counter_dir();
     // `check` with JSON messages is what rust-analyzer runs.
@@ -198,6 +206,10 @@ fn ide_check_is_background() {
 
 #[cargo_test]
 fn pool_is_shared_between_processes() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `job-pool` deviation, which stock mode turns off");
+        return;
+    }
     let p1 = counting_project("one");
     let p2 = counting_project("two");
     let dir = counter_dir();
@@ -237,6 +249,10 @@ fn make_exe() -> &'static str {
 /// `make` can run other jobs meanwhile.
 #[cargo_test]
 fn lock_wait_lends_inherited_token() {
+    if fork_stock_mode() {
+        eprintln!("skipped: needs the `job-pool` deviation, which stock mode turns off");
+        return;
+    }
     let make = make_exe();
     if cfg!(windows) || Command::new(make).arg("--version").output().is_err() {
         return;

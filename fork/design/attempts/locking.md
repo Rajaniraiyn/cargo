@@ -270,3 +270,22 @@ Status: adopted
   unit shared (`try_rewrite_now`'s fallback). The single-process undo path
   goes through `try_rewrite_now` in every `fork_freshness` test, since
   `locking` is on by default.
+- **CI "the rebuilds never crossed" (runs 47580961634 to 47586195187,
+  Linux):** the cause was CI's "Freshness tests in stock mode" step, added
+  by PR #3. It runs `cargo test -- freshness rebuild build_script::
+  cargo_report_rebuilds` with `__CARGO_FORK_TEST_MODE=stock`, and the
+  filter `rebuild` matches `crossed_rebuilds_both_succeed`. In stock mode
+  both commands use the whole-directory lock, so they run one after the
+  other and can never cross. With `-v` this showed up as one command
+  holding the build directory exclusively while the other waited.
+  - **Fix:** the `fork_locking` and `fork_job_pool` tests that need their
+    deviation now return early in stock mode with a message, as
+    `fork_freshness` already does.
+  - **First guess, wrong:** that `content-freshness` generations let a
+    process switch a unit back instead of rebuilding it, avoiding the
+    crossing. Turning generations off in the test changed nothing on CI,
+    so that change was dropped.
+  - **Kept from the diagnosis:** `-v` notes why per-unit locks are off
+    (NFS, or a probe result from `why_locks_dont_conflict`). The test runs
+    with `-v` and prints both commands' output when the rebuilds never
+    cross.
