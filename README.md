@@ -1,3 +1,103 @@
+# Cargo that compiles dependencies once
+
+An unofficial fork of [Cargo](https://github.com/rust-lang/cargo), not affiliated with the Rust
+project. It keeps compiled dependencies in one place, and uses them again in other checkouts,
+worktrees and projects. Commands, `Cargo.toml`, `Cargo.lock` and the programs that you build stay the
+same.
+
+<a href="https://rajaniraiyn.dev/cargo"><img src="fork/site/chart.svg" alt="Build times in a second git worktree of popular Rust projects, with the official Cargo and with this fork" width="760"></a>
+
+<details>
+<summary>All measurements</summary>
+
+Seconds, official Cargo → this fork:
+
+| | First build | `check` after `build` | Second worktree |
+|---|---|---|---|
+| ripgrep | 4.9 → 5.1 | 2.3 → 0.8 | 4.8 → 2.7 |
+| bat | 31.3 → 27.6 | 11.4 → 0.7 | 22.1 → 6.0 |
+| starship | 51.1 → 40.0 | 20.9 → 2.9 | 41.8 → 15.0 |
+| helix | 46.0 → 52.5 | 14.0 → 5.9 | 47.3 → 20.7 |
+| nushell | 139.4 → 118.0 | 38.8 → 11.9 | 123.2 → 82.3 |
+| uv | 120.4 → 100.5 | 75.7 → 23.8 | 115.1 → 76.0 |
+
+Debug builds with Rust 1.100.1 and version 1.103.0-1 of this fork, on an Apple M3 with 16 GB of memory.
+Downloads aren't included. Each time is a single run, and the first builds only differ by chance. Run
+[`fork/bench/projects.py`](fork/bench/projects.py) to measure it on your computer.
+
+</details>
+
+## Install
+
+On Linux and macOS:
+
+```sh
+curl -fsSL https://github.com/Rajaniraiyn/cargo/releases/latest/download/install.sh | sh
+```
+
+On Windows:
+
+```powershell
+irm https://github.com/Rajaniraiyn/cargo/releases/latest/download/install.ps1 | iex
+```
+
+Or with [mise](https://mise.jdx.dev): `mise use -g github:Rajaniraiyn/cargo`
+
+Then use `cargo` as always. There are builds for x86-64 and ARM64, for Windows, macOS 11 or later, and
+Linux with glibc 2.35 or later (not Alpine).
+
+- **Your setup stays as it is.** The script adds the directory `~/.cargo/fork` and puts it first on
+  `PATH`. It uses the Rust toolchains that you have. `rust-toolchain.toml` and `cargo +nightly` still
+  choose the compiler, but Cargo itself is always this one. Your projects need no changes, and can
+  still be built with the official Cargo.
+- **It updates itself** once a day in the background. To turn that off, set `auto-update = false` under
+  `[fork]` in `~/.cargo/config.toml`. `cargo self-update` updates immediately.
+- **To go back to the official Cargo,** run the script again to remove this one, and delete
+  `~/.cargo/storage`:
+
+  ```sh
+  curl -fsSL https://github.com/Rajaniraiyn/cargo/releases/latest/download/install.sh | sh -s -- --uninstall
+  ```
+
+  ```powershell
+  & ([scriptblock]::Create((irm https://github.com/Rajaniraiyn/cargo/releases/latest/download/install.ps1))) -Uninstall
+  ```
+
+## What is different
+
+| | |
+|---|---|
+| **Dependencies are compiled once** | Another worktree, another project, or a build after `cargo clean` takes them from `~/.cargo/storage`. They share the space on disk if the file system supports it. |
+| **`check`, `clippy` and `doc` use what `build` compiled** | Dependencies that were already compiled aren't checked again. |
+| **Nothing changed, nothing done** | A repeated `build`, `check`, `clippy`, `run` or `doc` finishes almost at once. |
+| **rustup starts once at most** | Otherwise it can start before every run of the compiler. |
+| **Better use of the computer** | Crates are unpacked in parallel. Fewer compilers run while memory is low, on Windows and Linux. Builds in the background use the fast cores on Windows. |
+| **It cleans up** | Compiled dependencies that weren't used for 14 days are deleted automatically. |
+
+Most of this can be turned off. [`fork/features`](fork/features) has a page for each feature. For
+example, in `~/.cargo/config.toml`:
+
+```toml
+[fork]
+shared-units = false
+```
+
+## Limits
+
+- The first build on a computer isn't faster, and your own crates are compiled in each checkout.
+- Dependencies are only shared if the compiler, version, features, profile and flags are the same, and
+  if the project is on the same drive as `~/.cargo`.
+- Nothing is shared when a `RUSTC_WRAPPER` like sccache is used.
+- It is based on the development version of Cargo, so its version number is higher than that of stable
+  Rust. It is tested with the latest stable toolchain on Linux, macOS and Windows.
+
+Please don't report problems with this fork to the Cargo team. [`fork/README.md`](fork/README.md)
+explains how it is developed.
+
+The README of Cargo follows.
+
+---
+
 # Cargo
 
 Cargo downloads your Rust project’s dependencies and compiles your project.

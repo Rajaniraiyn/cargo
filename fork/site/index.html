@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cargo that compiles dependencies once</title>
+<meta name="description" content="An unofficial fork of Cargo that uses compiled dependencies again in other worktrees and projects.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7'/><path d='M8 12l8-4 8 4v9l-8 4-8-4z' fill='none' stroke='white' stroke-width='2' stroke-linejoin='round'/></svg>">
+<style>
+  :root { --bg: #fff; --text: #171717; --muted: #666; --line: #eaeaea; --code: #fafafa }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0a0a0a; --text: #ededed; --muted: #a1a1a1; --line: #262626; --code: #111 } }
+  * { box-sizing: border-box; margin: 0 }
+  body { background: var(--bg); color: var(--text); font: 16px/1.6 Geist, Inter, system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased }
+  main, footer { max-width: 720px; margin: 0 auto; padding: 0 24px }
+  main { padding-top: 96px }
+  h1 { font-size: clamp(32px, 7vw, 48px); line-height: 1.1; letter-spacing: -.04em; font-weight: 600; text-wrap: balance }
+  h2 { font-size: 16px; font-weight: 600; margin-bottom: 4px }
+  p { color: var(--muted); text-wrap: pretty }
+  a { color: var(--text); text-underline-offset: 3px }
+  .lead { font-size: 18px; margin: 20px 0 32px }
+  .install { border: 1px solid var(--line); border-radius: 8px; background: var(--code); overflow: hidden }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); padding: 0 6px }
+  button { font: inherit; font-size: 13px; color: var(--muted); background: none; border: 0; padding: 10px; cursor: pointer }
+  button:hover, .tabs [aria-selected=true] { color: var(--text) }
+  .tabs [aria-selected=true] { box-shadow: inset 0 -1px var(--text) }
+  :focus-visible { outline: 2px solid currentColor; outline-offset: -2px; border-radius: 6px }
+  #copy { margin-left: auto }
+  pre { padding: 16px; overflow-x: auto; font: 13px/1.6 "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace }
+  figure { margin: 64px 0 }
+  img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px }
+  figcaption { font-size: 13px; color: var(--muted); margin-top: 12px }
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 32px }
+  .features p, footer { font-size: 14px }
+  footer { display: flex; flex-wrap: wrap; gap: 8px 24px; color: var(--muted); margin-top: 80px; padding-top: 24px; padding-bottom: 48px }
+  footer span { margin-right: auto }
+  @media (max-width: 560px) { main { padding-top: 56px } footer span { flex-basis: 100% } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Cargo that compiles dependencies once</h1>
+  <p class="lead">A drop-in fork of Cargo. It keeps compiled dependencies in one place, and uses them again in other worktrees, checkouts and projects.</p>
+
+  <div class="install">
+    <div class="tabs" role="tablist" aria-label="Operating system">
+      <button role="tab" id="unix" aria-selected="true" aria-controls="command">Linux and macOS</button>
+      <button role="tab" id="windows" aria-selected="false" aria-controls="command">Windows</button>
+      <button id="copy" type="button">Copy</button>
+    </div>
+    <pre id="command" role="tabpanel" tabindex="0" aria-labelledby="unix">curl -fsSL https://github.com/Rajaniraiyn/cargo/releases/latest/download/install.sh | sh</pre>
+  </div>
+  <noscript><p>On Windows: <code>irm https://github.com/Rajaniraiyn/cargo/releases/latest/download/install.ps1 | iex</code></p></noscript>
+
+  <figure>
+    <img src="chart.svg" alt="Build times in a second worktree of popular Rust projects, with the official Cargo and with this fork" width="760" height="392">
+    <figcaption>Debug builds with Rust 1.100.1 on an Apple M3 with 16 GB of memory, with version 1.103.0-1 of this fork.</figcaption>
+  </figure>
+
+  <div class="features">
+    <div><h2>Shared dependencies</h2><p>A new worktree, or a build after <code>cargo clean</code>, only compiles your own crates.</p></div>
+    <div><h2>Less checking</h2><p><code>check</code>, <code>clippy</code> and <code>doc</code> use what <code>build</code> already compiled.</p></div>
+    <div><h2>Your setup stays</h2><p>It works with your projects and rustup toolchains as they are, and one command removes it.</p></div>
+    <div><h2>Cleans up</h2><p>Compiled dependencies that weren’t used for 14 days are deleted.</p></div>
+  </div>
+</main>
+<footer>
+  <span>Unofficial, not affiliated with the Rust project.</span>
+  <a href="https://github.com/Rajaniraiyn/cargo#readme">Documentation</a>
+  <a href="https://github.com/Rajaniraiyn/cargo">GitHub</a>
+</footer>
+<script>
+  const command = document.getElementById("command"), copy = document.getElementById("copy")
+  const commands = {
+    unix: command.textContent,
+    windows: "irm https://github.com/Rajaniraiyn/cargo/releases/latest/download/install.ps1 | iex",
+  }
+  function select(name) {
+    command.textContent = commands[name]
+    command.setAttribute("aria-labelledby", name)
+    for (const id in commands) document.getElementById(id).setAttribute("aria-selected", id === name)
+  }
+  for (const id in commands) document.getElementById(id).onclick = () => select(id)
+  if (/Windows/.test(navigator.userAgent)) select("windows")
+  copy.onclick = async () => {
+    await navigator.clipboard.writeText(command.textContent)
+    copy.textContent = "Copied"
+    setTimeout(() => copy.textContent = "Copy", 1500)
+  }
+</script>
+</body>
+</html>

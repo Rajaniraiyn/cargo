@@ -44,6 +44,7 @@ pub mod diagnostic_server;
 pub mod edit_distance;
 pub mod errors;
 pub mod flock;
+pub mod fork;
 pub mod frontmatter;
 pub mod graph;
 mod hasher;

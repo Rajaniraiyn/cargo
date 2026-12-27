@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 392" role="img" aria-labelledby="t">
+<title id="t">Building in a second git worktree. ripgrep: 4.8 seconds with official Cargo, 2.7 with this fork; bat: 22.1 seconds with official Cargo, 6.0 with this fork; starship: 41.8 seconds with official Cargo, 15.0 with this fork; helix: 47.3 seconds with official Cargo, 20.7 with this fork; nushell: 123.2 seconds with official Cargo, 82.3 with this fork; uv: 115.1 seconds with official Cargo, 76.0 with this fork</title>
+<style>
+.bg { fill: #ffffff } .title, .value { fill: #191919 } .text { fill: #666666 }
+.fork { fill: #257de0 } .official { fill: #b4b4b4 } .axis { stroke: #dcdcdc }
+@media (prefers-color-scheme: dark) {
+  .bg { fill: #191919 } .title, .value { fill: #efefef } .text { fill: #9c9c9c }
+  .fork { fill: #338ced } .official { fill: #6e6e6e } .axis { stroke: #383838 }
+}
+text { font: 13px system-ui, -apple-system, "Segoe UI", sans-serif } .title { font-size: 16px; font-weight: 600 }
+.value { font-variant-numeric: tabular-nums }
+</style>
+<rect class="bg" width="760" height="392" rx="8"/>
+<text class="title" x="20" y="32">Building in a second git worktree</text>
+<text class="text" x="740" y="32" text-anchor="end">seconds, shorter is better</text>
+<rect class="official" x="20" y="52" width="12" height="12" rx="3"/><text class="text" x="38" y="63">Official Cargo</text>
+<rect class="fork" x="150" y="52" width="12" height="12" rx="3"/><text class="text" x="168" y="63">This fork</text>
+<text class="title" style="font-size:13px;font-weight:400" x="88" y="116" text-anchor="end">ripgrep</text>
+<path class="official" d="M100 96h19.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-19.0z"/>
+<text class="value" x="130.0" y="108">4.8</text>
+<path class="fork" d="M100 112h8.7q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-8.7z"/>
+<text class="value" x="119.7" y="124">2.7</text>
+<text class="title" style="font-size:13px;font-weight:400" x="88" y="164" text-anchor="end">bat</text>
+<path class="official" d="M100 144h101.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-101.8z"/>
+<text class="value" x="212.8" y="156">22.1</text>
+<path class="fork" d="M100 160h24.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-24.8z"/>
+<text class="value" x="135.8" y="172">6.0</text>
+<text class="title" style="font-size:13px;font-weight:400" x="88" y="212" text-anchor="end">starship</text>
+<path class="official" d="M100 192h196.3q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-196.3z"/>
+<text class="value" x="307.3" y="204">41.8</text>
+<path class="fork" d="M100 208h67.8q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-67.8z"/>
+<text class="value" x="178.8" y="220">15.0</text>
+<text class="title" style="font-size:13px;font-weight:400" x="88" y="260" text-anchor="end">helix</text>
+<path class="official" d="M100 240h222.4q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-222.4z"/>
+<text class="value" x="333.4" y="252">47.3</text>
+<path class="fork" d="M100 256h95.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-95.0z"/>
+<text class="value" x="206.0" y="268">20.7</text>
+<text class="title" style="font-size:13px;font-weight:400" x="88" y="308" text-anchor="end">nushell</text>
+<path class="official" d="M100 288h586.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-586.0z"/>
+<text class="value" x="697.0" y="300">123.2</text>
+<path class="fork" d="M100 304h390.1q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-390.1z"/>
+<text class="value" x="501.1" y="316">82.3</text>
+<text class="title" style="font-size:13px;font-weight:400" x="88" y="356" text-anchor="end">uv</text>
+<path class="official" d="M100 336h547.5q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-547.5z"/>
+<text class="value" x="658.5" y="348">115.1</text>
+<path class="fork" d="M100 352h360.0q4.0 0 4.0 4.0v6.0q0 4.0 -4.0 4.0h-360.0z"/>
+<text class="value" x="471.0" y="364">76.0</text>
+<path class="axis" d="M99.5 90V376"/></svg>
