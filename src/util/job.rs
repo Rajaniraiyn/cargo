@@ -123,6 +123,8 @@ mod imp {
             return None;
         }
 
+        unsafe { crate::util::full_speed::start(job.inner) };
+
         Some(Setup { job })
     }
 

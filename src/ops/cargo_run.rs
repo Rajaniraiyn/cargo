@@ -125,5 +125,9 @@ pub fn run(
 
     gctx.shell().status("Running", process.to_string())?;
 
+    // Only the build is urgent.
+    #[cfg(windows)]
+    crate::util::full_speed::stop();
+
     process.exec_replace()
 }
