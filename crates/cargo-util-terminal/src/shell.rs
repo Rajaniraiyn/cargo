@@ -26,6 +26,13 @@ pub struct Shell {
     /// The progress line currently shown, set by [`Shell::transient_status`].
     /// Used for redrawing in a single write.
     transient_line: Option<Vec<u8>>,
+    /// See [`Shell::start_recording`].
+    recording: Option<Recording>,
+}
+
+struct Recording {
+    printed: Vec<u8>,
+    with_status: bool,
 }
 
 impl fmt::Debug for Shell {
@@ -68,6 +75,7 @@ impl Shell {
             verbosity: Verbosity::Verbose,
             needs_clear: false,
             transient_line: None,
+            recording: None,
         }
     }
 
@@ -78,6 +86,7 @@ impl Shell {
             verbosity: Verbosity::Verbose,
             needs_clear: false,
             transient_line: None,
+            recording: None,
         }
     }
 
@@ -90,9 +99,14 @@ impl Shell {
         color: &Style,
         justified: bool,
     ) -> CargoResult<()> {
+        self.recording
+            .take_if(|recording| justified && !recording.with_status);
         match self.verbosity {
             Verbosity::Quiet => Ok(()),
             _ => {
+                if let Some(recording) = &mut self.recording {
+                    format_message(&mut recording.printed, status, message, color, justified)?;
+                }
                 if self.needs_clear
                     && self.err_supports_color()
                     && message.is_some()
@@ -157,8 +171,25 @@ impl Shell {
         }
     }
 
+    /// Keeps what is going to be printed, for a terminal with colors.
+    ///
+    /// It fails if there is output to stdout, or without `with_status` if there is a status. That
+    /// also applies to a status that is hidden because of [`Verbosity::Quiet`]. Progress is ignored.
+    pub fn start_recording(&mut self, with_status: bool) {
+        self.recording = Some(Recording {
+            printed: Vec::new(),
+            with_status,
+        });
+    }
+
+    /// Returns what was printed to stderr since [`Shell::start_recording`], if that didn't fail.
+    pub fn stop_recording(&mut self) -> Option<Vec<u8>> {
+        self.recording.take().map(|recording| recording.printed)
+    }
+
     /// Gets a reference to the underlying stdout writer.
     pub fn out(&mut self) -> &mut dyn Write {
+        self.recording = None;
         if self.needs_clear {
             self.err_erase_line();
         }
@@ -460,6 +491,11 @@ impl Shell {
 
     /// Prints a message to stderr and translates ANSI escape code into console colors.
     pub fn print_ansi_stderr(&mut self, message: &[u8]) -> CargoResult<()> {
+        if let Some(recording) = &mut self.recording {
+            recording.printed.extend_from_slice(message);
+            // Callers write this themselves.
+            recording.printed.push(b'\n');
+        }
         if self.needs_clear {
             self.err_erase_line();
         }
@@ -507,6 +543,10 @@ impl Shell {
             .decor_style(decor_style)
             .no_graphics(!self.graphics())
             .render(report);
+        if let Some(recording) = &mut self.recording {
+            recording.printed.extend_from_slice(rendered.as_bytes());
+            recording.printed.push(b'\n');
+        }
         self.err().write_all(rendered.as_bytes())?;
         self.err().write_all(b"\n")?;
         Ok(())
@@ -849,6 +889,7 @@ mod tests {
             verbosity: Verbosity::Verbose,
             needs_clear: false,
             transient_line: None,
+            recording: None,
         }
     }
 

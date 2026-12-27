@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::Path;
 
+use cargo::compiler::up_to_date::Skipped;
 use cargo::ops::{self, CompileFilter, Packages};
 use cargo::util::closest;
 use cargo::workspace::Workspace;
@@ -88,6 +89,16 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
     };
 
     ops::run(&ws, &compile_opts, &values_os(args, "args")).map_err(|err| to_run_error(gctx, err))
+}
+
+/// Does what is left of a command that had nothing to compile.
+pub fn finish_skipped(gctx: &GlobalContext, skipped: Skipped) -> CliResult {
+    match skipped {
+        Skipped::Nothing => Ok(()),
+        Skipped::Run(process) => {
+            ops::run_program(gctx, process).map_err(|err| to_run_error(gctx, err))
+        }
+    }
 }
 
 /// See also `util/toml/mod.rs`s `is_embedded`

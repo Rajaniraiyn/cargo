@@ -3,9 +3,11 @@ use std::fmt::Write as _;
 use std::iter;
 use std::path::Path;
 
-use crate::compiler::UnitOutput;
+use cargo_util::ProcessBuilder;
+
+use crate::compiler::{UnitOutput, up_to_date};
 use crate::ops;
-use crate::util::CargoResult;
+use crate::util::{CargoResult, GlobalContext};
 use crate::workspace::MaybePackage;
 use crate::workspace::{TargetKind, Workspace};
 
@@ -119,6 +121,12 @@ pub fn run(
     // by `compile.target_process` (the package's root directory)
     process.args(args).cwd(gctx.cwd());
 
+    up_to_date::finish_with(gctx, &process)?;
+    run_program(gctx, process)
+}
+
+/// Replaces Cargo with the program.
+pub fn run_program(gctx: &GlobalContext, mut process: ProcessBuilder) -> CargoResult<()> {
     if gctx.extra_verbose() {
         process.display_env_vars();
     }

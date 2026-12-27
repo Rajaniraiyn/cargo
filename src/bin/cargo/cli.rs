@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::fmt::Write;
 
 use anyhow::{Context as _, anyhow};
+use cargo::compiler::up_to_date;
 use cargo::context::TermConfig;
 use cargo::util::style;
 use cargo::workspace::{CliUnstable, features};
@@ -97,9 +98,13 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
             Some(&exec),
         )?;
         commands::self_update::start_in_background(gctx, cmd);
+        if let Some(skipped) = up_to_date::skip(gctx, cmd) {
+            return commands::run::finish_skipped(gctx, skipped);
+        }
         super::init_git();
 
         exec.exec(gctx, subcommand_args)?;
+        up_to_date::finish(gctx)?;
     }
     Ok(())
 }

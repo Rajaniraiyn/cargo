@@ -912,7 +912,6 @@ impl<'gctx> DrainState<'gctx> {
             TomlDebugInfo::None => "",
         };
 
-        let time_elapsed = util::elapsed(build_runner.bcx.gctx.invocation_instant().elapsed());
         if let Err(e) = self
             .timings
             .finished(build_runner, &errors.to_error())
@@ -945,14 +944,8 @@ impl<'gctx> DrainState<'gctx> {
             // `display_error` inside `handle_error`.
             (Err(anyhow::Error::new(AlreadyPrintedError::new(error))),)
         } else if self.queue.is_empty() && self.pending_queue.is_empty() {
-            let profile_link = build_runner.bcx.gctx.shell().err_hyperlink(
-                "https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles",
-            );
-            let message = format!(
-                "{profile_link}`{profile_name}` profile [{opt_type}]{profile_link:#} target(s) in {time_elapsed}",
-            );
-            // It doesn't really matter if this fails.
-            let _ = build_runner.bcx.gctx.shell().status("Finished", message);
+            let can_skip = self.per_package_future_incompat_reports.is_empty();
+            super::up_to_date::compiled(build_runner, &profile_name, &opt_type, can_skip);
             future_incompat::save_and_display_report(
                 build_runner.bcx,
                 &self.per_package_future_incompat_reports,
