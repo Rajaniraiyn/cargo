@@ -1641,6 +1641,17 @@ fn build_base_args(
         cmd.arg("-C").arg(format!("strip={}", strip));
     }
 
+    // rustc always has MSVC's linker write a PDB, also without debug information. Then it only
+    // lists the names of functions, and is often ten times as large as the program.
+    if debuginfo == TomlDebugInfo::None
+        && (unit.target.is_custom_build() || unit.target.proc_macro())
+        && unit.kind.is_host()
+        && bcx.host_triple().ends_with("-msvc")
+        && crate::util::fork::enabled(bcx.gctx, "skip-host-pdb")
+    {
+        cmd.arg("-C").arg("link-arg=/DEBUG:NONE");
+    }
+
     if unit.is_std {
         // -Zforce-unstable-if-unmarked prevents the accidental use of
         // unstable crates within the sysroot (such as "extern crate libc" or
