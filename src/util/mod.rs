@@ -68,6 +68,7 @@ mod progress;
 mod queue;
 pub mod restricted_names;
 pub mod rustc;
+pub mod rustup;
 mod semver_eval_ext;
 mod semver_ext;
 pub mod sqlite;
