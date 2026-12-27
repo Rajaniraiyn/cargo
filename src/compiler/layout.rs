@@ -377,6 +377,11 @@ pub struct SharedStorageLayout {
     pub build_index: PathBuf,
     /// Staging area for files being inserted into `objects`.
     pub staging: PathBuf,
+    /// Results of rustc invocations by the hash of their inputs, partitioned like `objects`.
+    /// See [`ActionCache`](super::action_cache::ActionCache).
+    pub actions: PathBuf,
+    /// Copies of build script `OUT_DIR`s, named by the hash of their contents.
+    pub out_dirs: PathBuf,
 }
 
 impl SharedStorageLayout {
@@ -385,12 +390,19 @@ impl SharedStorageLayout {
             objects: root.join("objects"),
             build_index: root.join("build-index"),
             staging: root.join(".staging"),
+            actions: root.join("actions"),
+            out_dirs: root.join("out-dirs"),
         }
     }
 
     /// Returns the path of the object with the given hex encoded hash.
     pub fn object(&self, hash: &str) -> PathBuf {
         self.objects.join(&hash[..2]).join(&hash[2..])
+    }
+
+    /// Returns the path of the action with the given key.
+    pub fn action(&self, key: &str) -> PathBuf {
+        self.actions.join(&key[..2]).join(&key[2..])
     }
 
     /// Returns the path of the last-used timestamp for the build manifest with the given hash.

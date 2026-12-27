@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
@@ -20,6 +21,7 @@ pub struct SharedStorage {
     /// Forces hardlinks instead of reflinks to make testing easier.
     /// Enabled when __CARGO_TEST_SHARED_STORAGE_FORCE_HARDLINK=1
     force_hardlink: bool,
+    has_saved_outputs: AtomicBool,
 }
 
 impl SharedStorage {
@@ -40,7 +42,12 @@ impl SharedStorage {
         Ok(Self {
             layout: SharedStorageLayout::new(&root),
             force_hardlink,
+            has_saved_outputs: AtomicBool::new(false),
         })
+    }
+
+    pub fn layout(&self) -> &SharedStorageLayout {
+        &self.layout
     }
 
     pub fn insert_or_dedup_out_dir(&self, out_dir: &Path) -> CargoResult<String> {
@@ -72,7 +79,16 @@ impl SharedStorage {
         Ok(unit_output_hash)
     }
 
+    /// Whether [`Self::save_build_outputs`] was called, which happens if the build succeeds.
+    pub fn has_saved_outputs(&self) -> bool {
+        self.has_saved_outputs.load(Ordering::Relaxed)
+    }
+
     pub fn save_build_outputs(&self, hashes: &BTreeSet<String>) -> CargoResult<()> {
+        self.has_saved_outputs.store(true, Ordering::Relaxed);
+        if hashes.is_empty() {
+            return Ok(());
+        }
         let manifest = BuildManifest {
             unit_outputs: hashes.clone(),
         };
@@ -116,8 +132,17 @@ impl SharedStorage {
         let hash = hash(path)?;
         let storage_path = self.layout.object(&hash.to_hex());
 
-        if !self.insert(path, &storage_path)? {
-            self.dedup(path, &storage_path)?;
+        let mut inserted = self.insert(path, &storage_path)?;
+        if !inserted && self::hash(&storage_path)? != hash {
+            // Something modified the object, for example through a hardlink. Don't replace a
+            // good file with it.
+            paths::remove_file(&storage_path)?;
+            inserted = self.insert(path, &storage_path)?;
+        }
+        if !inserted && let Err(e) = self.dedup(path, &storage_path) {
+            // Only costs disk space. On Windows this is common, as dependents that started
+            // when the `.rmeta` was ready still have it open.
+            trace!(?path, ?e, "failed to deduplicate");
         }
 
         Ok(hash)
@@ -184,7 +209,7 @@ impl SharedStorage {
 }
 
 #[instrument]
-fn hash(path: &Path) -> CargoResult<Hash> {
+pub(super) fn hash(path: &Path) -> CargoResult<Hash> {
     let mut hasher = blake3::Hasher::new();
     let file = File::open(path)?;
     hasher.update_reader(file)?;

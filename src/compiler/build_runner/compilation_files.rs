@@ -12,10 +12,11 @@ use cargo_util_schemas::manifest::TomlTrimPaths;
 use tracing::{debug, warn};
 
 use super::{BuildContext, BuildRunner, CompileKind, FileFlavor, Layout};
+use crate::compiler::action_cache::ActionCache;
 use crate::compiler::shared_storage::SharedStorage;
 use crate::compiler::trim_paths;
 use crate::compiler::{CompileMode, CompileTarget, FileType, Unit};
-use crate::util::{self, CargoResult, OnceExt, StableHasher};
+use crate::util::{self, CargoResult, OnceExt, StableHasher, fork};
 use crate::workspace::Target;
 use crate::workspace::TargetKind;
 use crate::workspace::Workspace;
@@ -144,6 +145,7 @@ pub struct CompilationFiles<'a, 'gctx> {
     outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,
     /// The shared object storage
     shared_storage: Option<Arc<SharedStorage>>,
+    action_cache: Option<Arc<ActionCache>>,
 }
 
 /// Info about a single file emitted by the compiler.
@@ -197,6 +199,11 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
                     .ok()
             })
             .map(Arc::new);
+        let action_cache = shared_storage
+            .clone()
+            .filter(|_| fork::enabled(build_runner.bcx.gctx, "shared-units"))
+            .and_then(|storage| ActionCache::new(build_runner.bcx, storage))
+            .map(Arc::new);
         Ok(CompilationFiles {
             host,
             target,
@@ -206,6 +213,7 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             metas,
             outputs,
             shared_storage,
+            action_cache,
         })
     }
 
@@ -645,6 +653,10 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
 
     pub fn shared_storage(&self) -> Option<Arc<SharedStorage>> {
         self.shared_storage.clone()
+    }
+
+    pub fn action_cache(&self) -> Option<Arc<ActionCache>> {
+        self.action_cache.clone()
     }
 
     /// Append the SBOM suffix to the file name.

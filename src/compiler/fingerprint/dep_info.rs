@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::io::Read;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str;
@@ -305,6 +306,7 @@ pub fn translate_dep_info(
 ) -> CargoResult<()> {
     let depinfo = parse_rustc_dep_info(rustc_dep_info)?;
 
+    let original_pkg_root = pkg_root;
     let build_root = crate::util::try_canonicalize(build_root)?;
     let pkg_root = crate::util::try_canonicalize(pkg_root)?;
     let ws_root = crate::util::try_canonicalize(ws_root)?;
@@ -353,6 +355,13 @@ pub fn translate_dep_info(
         // The path may be absolute or relative, canonical or not. Make sure
         // it is canonicalized so we are comparing the same kinds of paths.
         let abs_file = rustc_cwd.join(file);
+        // Most files are ignored below, and finding the canonical path is slow.
+        if !allow_package
+            && abs_file.starts_with(original_pkg_root)
+            && !abs_file.components().any(|c| c == Component::ParentDir)
+        {
+            return None;
+        }
         // If canonicalization fails, just use the abs path. There is currently
         // a bug where --remap-path-prefix is affecting .d files, causing them
         // to point to non-existent paths.

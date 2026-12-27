@@ -810,7 +810,9 @@ impl GlobalContext {
     }
 
     pub fn shared_storage_dir(&self) -> Option<PathBuf> {
-        if !self.cli_unstable().shared_object_storage {
+        if !self.cli_unstable().shared_object_storage
+            && !crate::util::fork::enabled(self, "shared-units")
+        {
             return None;
         }
 

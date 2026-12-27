@@ -17,9 +17,9 @@ use crate::compiler::unit_dependencies::IsArtifact;
 use crate::compiler::{CompileKind, CompileMode, CompileTarget};
 use crate::util::GlobalContext;
 use crate::util::interning::InternedString;
-use crate::workspace::Package;
 use crate::workspace::manifest::{Target, TargetKind};
 use crate::workspace::profiles::Profile;
+use crate::workspace::{Package, PackageId};
 
 /// Stable identifier for referencing a [`Unit`].
 ///
@@ -229,6 +229,8 @@ impl fmt::Debug for Unit {
 /// is only produced once.
 pub struct UnitInterner {
     state: RefCell<InternerState>,
+    /// Packages for which it makes no difference if the `default` feature is activated.
+    pub(crate) unused_default: RefCell<HashSet<PackageId>>,
 }
 
 struct InternerState {
@@ -242,6 +244,7 @@ impl UnitInterner {
             state: RefCell::new(InternerState {
                 cache: HashSet::default(),
             }),
+            unused_default: Default::default(),
         }
     }
 
@@ -255,7 +258,7 @@ impl UnitInterner {
         profile: Profile,
         kind: CompileKind,
         mode: CompileMode,
-        features: Vec<InternedString>,
+        mut features: Vec<InternedString>,
         rustflags: Rc<[String]>,
         rustdocflags: Rc<[String]>,
         links_overrides: Rc<BTreeMap<String, BuildOutput>>,
@@ -265,6 +268,9 @@ impl UnitInterner {
         artifact_target_for_features: Option<CompileTarget>,
         skip_non_compile_time_dep: bool,
     ) -> Unit {
+        if self.unused_default.borrow().contains(&pkg.package_id()) {
+            features.retain(|feature| feature.as_str() != "default");
+        }
         let target = match (is_std, target.kind()) {
             // This is a horrible hack to support build-std. `libstd` declares
             // itself with both rlib and dylib. We don't want to publicize
