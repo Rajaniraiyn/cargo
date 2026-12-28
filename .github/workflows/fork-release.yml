@@ -1,0 +1,117 @@
+# Publishes a release when a tag like `v1.103.0-1` is pushed: the version of Cargo, and a number
+# that counts the releases of this fork with that version. `fork/install.*`, `cargo self-update` and
+# tools like mise use what this creates.
+#
+# When started by hand, it only builds everything.
+name: Fork release
+
+on:
+  push:
+    tags: ["v1.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-release-${{ github.ref }}
+
+jobs:
+  test:
+    uses: ./.github/workflows/fork-ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      matrix:
+        include:
+          # The oldest Linux, so that it works with older versions of glibc as well.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15 }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find the version
+        run: |
+          cargo="$(sed -n 's/^version = "0\.\([0-9]*\)\.\([0-9]*\)".*/\1 \2/p' Cargo.toml | tail -n 1)"
+          expected="1.$((${cargo% *} - 1)).${cargo#* }"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="${GITHUB_REF_NAME#v}"; else version="$expected-0"; fi
+          if [[ ! "$version" =~ ^"$expected"-[0-9]+$ ]]; then
+            echo "::error::The tag has to be v$expected-<number>"
+            exit 1
+          fi
+          {
+            echo "CARGO_FORK_RELEASE=$version"
+            echo "CFG_VER_DESCRIPTION=$GITHUB_REPOSITORY $version"
+            echo "ARCHIVE=cargo-$version-$TARGET.tar.gz"
+          } >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "RUSTFLAGS=-Ctarget-feature=+crt-static" >> "$GITHUB_ENV"
+          fi
+      - run: rustup update --no-self-update stable && rustup default stable && rustup target add "$TARGET"
+      - run: cargo build --locked --release --bin cargo --features all-static --target "$TARGET"
+      - name: Pack
+        run: |
+          exe="cargo$([ "$RUNNER_OS" = Windows ] && echo .exe || true)"
+          release="target/$TARGET/release"
+          tar -czf "$ARCHIVE" -C "$release" "$exe" -C "$PWD" LICENSE-APACHE LICENSE-MIT LICENSE-THIRD-PARTY
+          # The other macOS can be run through Rosetta, if that is installed.
+          if [ "$TARGET" != x86_64-apple-darwin ]; then
+            "$release/$exe" -V | tee version
+            grep -F "$CARGO_FORK_RELEASE" version
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      # `gh attestation verify <file> --repo <repository>` shows that it was built here.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - run: gh release create "$GITHUB_REF_NAME" dist/* fork/install.sh fork/install.ps1 --verify-tag --title "Cargo fork ${GITHUB_REF_NAME#v}" --notes "$NOTES"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTES: |
+            An unofficial build of Cargo that shares compiled dependencies between projects.
+            [What is different, and how to install or remove it](https://github.com/${{ github.repository }}#readme)
+
+            If you already have it, run `cargo self-update`.
+
+            To check that a file was built by this repository, run
+            `gh attestation verify <file> --repo ${{ github.repository }}`.

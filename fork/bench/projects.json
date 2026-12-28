@@ -1,0 +1,290 @@
+{
+  "ripgrep": {
+    "version": "16.0.0",
+    "packages": 64,
+    "official": {
+      "first build": {
+        "seconds": 4.795,
+        "cpu_seconds": 21.2,
+        "written_mb": 332
+      },
+      "no changes": {
+        "seconds": 0.033,
+        "cpu_seconds": 0.0,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 2.306,
+        "cpu_seconds": 6.8,
+        "written_mb": 121
+      },
+      "second worktree": {
+        "seconds": 4.61,
+        "cpu_seconds": 21.1,
+        "written_mb": 333
+      }
+    },
+    "fork": {
+      "first build": {
+        "seconds": 5.089,
+        "cpu_seconds": 21.6,
+        "written_mb": 339
+      },
+      "no changes": {
+        "seconds": 0.01,
+        "cpu_seconds": 0.0,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 0.771,
+        "cpu_seconds": 1.2,
+        "written_mb": 31
+      },
+      "second worktree": {
+        "seconds": 2.577,
+        "cpu_seconds": 7.4,
+        "written_mb": 161
+      }
+    }
+  },
+  "bat": {
+    "version": "v0.27.0",
+    "packages": 300,
+    "official": {
+      "first build": {
+        "seconds": 23.333,
+        "cpu_seconds": 131.8,
+        "written_mb": 1213
+      },
+      "no changes": {
+        "seconds": 0.145,
+        "cpu_seconds": 0.2,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 8.442,
+        "cpu_seconds": 52.4,
+        "written_mb": 263
+      },
+      "second worktree": {
+        "seconds": 19.333,
+        "cpu_seconds": 110.9,
+        "written_mb": 1268
+      }
+    },
+    "fork": {
+      "first build": {
+        "seconds": 22.249,
+        "cpu_seconds": 119.6,
+        "written_mb": 1203
+      },
+      "no changes": {
+        "seconds": 0.147,
+        "cpu_seconds": 0.2,
+        "written_mb": 3
+      },
+      "check after build": {
+        "seconds": 0.718,
+        "cpu_seconds": 0.6,
+        "written_mb": 13
+      },
+      "second worktree": {
+        "seconds": 8.907,
+        "cpu_seconds": 7.4,
+        "written_mb": 194
+      }
+    }
+  },
+  "starship": {
+    "version": "v1.28.1",
+    "packages": 429,
+    "official": {
+      "first build": {
+        "seconds": 40.774,
+        "cpu_seconds": 178.4,
+        "written_mb": 2476
+      },
+      "no changes": {
+        "seconds": 0.137,
+        "cpu_seconds": 0.1,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 22.504,
+        "cpu_seconds": 87.4,
+        "written_mb": 456
+      },
+      "second worktree": {
+        "seconds": 35.145,
+        "cpu_seconds": 163.3,
+        "written_mb": 2499
+      }
+    },
+    "fork": {
+      "first build": {
+        "seconds": 47.624,
+        "cpu_seconds": 218.5,
+        "written_mb": 2702
+      },
+      "no changes": {
+        "seconds": 0.01,
+        "cpu_seconds": 0.0,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 3.12,
+        "cpu_seconds": 2.8,
+        "written_mb": 59
+      },
+      "second worktree": {
+        "seconds": 13.209,
+        "cpu_seconds": 22.6,
+        "written_mb": 879
+      }
+    }
+  },
+  "helix": {
+    "version": "25.07.1",
+    "packages": 321,
+    "official": {
+      "first build": {
+        "seconds": 42.948,
+        "cpu_seconds": 189.7,
+        "written_mb": 3002
+      },
+      "no changes": {
+        "seconds": 0.16,
+        "cpu_seconds": 0.2,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 16.622,
+        "cpu_seconds": 67.0,
+        "written_mb": 538
+      },
+      "second worktree": {
+        "seconds": 43.526,
+        "cpu_seconds": 192.2,
+        "written_mb": 3062
+      }
+    },
+    "fork": {
+      "first build": {
+        "seconds": 39.466,
+        "cpu_seconds": 178.2,
+        "written_mb": 2903
+      },
+      "no changes": {
+        "seconds": 0.011,
+        "cpu_seconds": 0.0,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 5.998,
+        "cpu_seconds": 9.1,
+        "written_mb": 271
+      },
+      "second worktree": {
+        "seconds": 20.699,
+        "cpu_seconds": 58.3,
+        "written_mb": 1867
+      }
+    }
+  },
+  "nushell": {
+    "version": "0.118.0",
+    "packages": 1044,
+    "official": {
+      "first build": {
+        "seconds": 139.327,
+        "cpu_seconds": 632.2,
+        "written_mb": 9131
+      },
+      "no changes": {
+        "seconds": 0.326,
+        "cpu_seconds": 0.3,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 39.828,
+        "cpu_seconds": 209.3,
+        "written_mb": 972
+      },
+      "second worktree": {
+        "seconds": 118.833,
+        "cpu_seconds": 581.2,
+        "written_mb": 7309
+      }
+    },
+    "fork": {
+      "first build": {
+        "seconds": 155.517,
+        "cpu_seconds": 667.6,
+        "written_mb": 9392
+      },
+      "no changes": {
+        "seconds": 0.011,
+        "cpu_seconds": 0.0,
+        "written_mb": 0
+      },
+      "check after build": {
+        "seconds": 11.715,
+        "cpu_seconds": 15.7,
+        "written_mb": 354
+      },
+      "second worktree": {
+        "seconds": 64.535,
+        "cpu_seconds": 243.8,
+        "written_mb": 4168
+      }
+    }
+  },
+  "uv": {
+    "version": "0.14.0",
+    "packages": 739,
+    "official": {
+      "first build": {
+        "seconds": 124.827,
+        "cpu_seconds": 554.3,
+        "written_mb": 5678
+      },
+      "no changes": {
+        "seconds": 0.395,
+        "cpu_seconds": 0.4,
+        "written_mb": 3
+      },
+      "check after build": {
+        "seconds": 68.816,
+        "cpu_seconds": 289.1,
+        "written_mb": 1303
+      },
+      "second worktree": {
+        "seconds": 132.328,
+        "cpu_seconds": 564.2,
+        "written_mb": 5383
+      }
+    },
+    "fork": {
+      "first build": {
+        "seconds": 124.691,
+        "cpu_seconds": 575.6,
+        "written_mb": 5344
+      },
+      "no changes": {
+        "seconds": 0.044,
+        "cpu_seconds": 0.1,
+        "written_mb": 8
+      },
+      "check after build": {
+        "seconds": 17.631,
+        "cpu_seconds": 44.7,
+        "written_mb": 749
+      },
+      "second worktree": {
+        "seconds": 67.911,
+        "cpu_seconds": 305.5,
+        "written_mb": 3861
+      }
+    }
+  }
+}

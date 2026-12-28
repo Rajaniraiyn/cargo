@@ -96,6 +96,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
             global_args,
             Some(&exec),
         )?;
+        commands::self_update::start_in_background(gctx, cmd);
         super::init_git();
 
         exec.exec(gctx, subcommand_args)?;
