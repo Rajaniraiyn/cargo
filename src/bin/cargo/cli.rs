@@ -27,7 +27,7 @@ pub fn main(gctx: &mut GlobalContext) -> CliResult {
     // In general, try to avoid loading config values unless necessary (like
     // the [alias] table).
 
-    let args = cli(gctx).try_get_matches()?;
+    let args = cli(gctx).try_get_matches_from(cargo::util::rustup::args())?;
 
     // Update the process-level notion of cwd
     if let Some(new_cwd) = args.get_one::<std::path::PathBuf>("directory") {

@@ -27,6 +27,7 @@ use crate::command_prelude::*;
 
 fn main() {
     let _guard = setup_logger();
+    cargo::util::rustup::skip_proxies();
 
     let mut gctx = match GlobalContext::default() {
         Ok(gctx) => gctx,
