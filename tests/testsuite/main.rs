@@ -109,6 +109,7 @@ mod fork_host_pdb;
 mod fork_memory;
 mod fork_rustup;
 mod fork_shared_units;
+mod fork_up_to_date;
 mod freshness;
 mod freshness_checksum;
 mod freshness_mtime;

@@ -57,6 +57,7 @@ mod unit;
 pub mod unit_dependencies;
 pub mod unit_graph;
 pub mod unused_deps;
+pub mod up_to_date;
 
 use std::borrow::Cow;
 use std::cell::OnceCell;

@@ -27,7 +27,7 @@ pub use self::cargo_report::sessions::ReportSessionsOptions;
 pub use self::cargo_report::sessions::report_sessions;
 pub use self::cargo_report::timings::ReportTimingsOptions;
 pub use self::cargo_report::timings::report_timings;
-pub use self::cargo_run::run;
+pub use self::cargo_run::{run, run_program};
 pub use self::cargo_test::{TestOptions, run_benches, run_tests};
 pub use self::cargo_uninstall::uninstall;
 pub use self::cargo_update::UpdateOptions;
