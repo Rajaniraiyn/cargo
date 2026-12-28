@@ -105,6 +105,7 @@ mod fix_n_times;
 mod flags_without_value;
 mod fork_check_after_build;
 mod fork_default_feature;
+mod fork_host_pdb;
 mod fork_rustup;
 mod fork_shared_units;
 mod freshness;
