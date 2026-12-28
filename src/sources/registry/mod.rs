@@ -208,6 +208,7 @@ use crate::sources::source::Source;
 use crate::util::VersionReqMatchMode;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::interning::InternedString;
+use crate::util::io_pool;
 use crate::util::{CargoResult, Filesystem, GlobalContext, LimitErrorReader, restricted_names};
 use crate::util::{VersionExt, hex};
 use crate::workspace::dependency::Dependency;
@@ -553,7 +554,7 @@ impl<'gctx> RegistrySource<'gctx> {
     /// `.cargo-ok` file is found.
     ///
     /// [CVE-2022-36113]: https://blog.rust-lang.org/2022/09/14/cargo-cves.html#arbitrary-file-corruption-cve-2022-36113
-    fn unpack_package(&self, pkg: PackageId, tarball: &File) -> CargoResult<PathBuf> {
+    async fn unpack_package(&self, pkg: PackageId, tarball: &File) -> CargoResult<PathBuf> {
         let package_dir = format!("{}-{}", pkg.name(), pkg.version());
         let dst = self.src_path.join(&package_dir);
         let path = dst.join(PACKAGE_SOURCE_LOCK);
@@ -588,20 +589,29 @@ impl<'gctx> RegistrySource<'gctx> {
         }
         dst.create_dir()?;
 
-        let bytes_written = unpack(self.gctx, tarball, unpack_dir, &|_| true)?;
-        update_mtime_for_generated_files(unpack_dir);
+        let size_limit = max_unpack_size(self.gctx, tarball.metadata()?.len());
+        let tarball = tarball.try_clone()?;
+        let ok_path = path.to_path_buf();
+        // On another thread, so that other crates are downloaded and unpacked in the meantime.
+        let bytes_written = io_pool::run(move || -> CargoResult<u64> {
+            let unpack_dir = ok_path.parent().unwrap();
+            let bytes_written = unpack(size_limit, &tarball, unpack_dir, &|_| true)?;
+            update_mtime_for_generated_files(unpack_dir);
 
-        // Now that we've finished unpacking, create and write to the lock file to indicate that
-        // unpacking was successful.
-        let mut ok = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("failed to open `{}`", path.display()))?;
+            // Now that we've finished unpacking, create and write to the lock file to indicate
+            // that unpacking was successful.
+            let mut ok = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&ok_path)
+                .with_context(|| format!("failed to open `{}`", ok_path.display()))?;
 
-        let lock_meta = LockMetadata { v: 1 };
-        write!(ok, "{}", serde_json::to_string(&lock_meta).unwrap())?;
+            let lock_meta = LockMetadata { v: 1 };
+            write!(ok, "{}", serde_json::to_string(&lock_meta).unwrap())?;
+            Ok(bytes_written)
+        })
+        .await?;
 
         self.gctx
             .deferred_global_last_use()?
@@ -636,7 +646,8 @@ impl<'gctx> RegistrySource<'gctx> {
         let dst = unpack_dir.join(format!("{}-{}", pkg.name(), pkg.version()));
         let tarball =
             File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-        unpack(self.gctx, &tarball, &dst, include)?;
+        let size_limit = max_unpack_size(self.gctx, tarball.metadata()?.len());
+        unpack(size_limit, &tarball, &dst, include)?;
         update_mtime_for_generated_files(&dst);
         Ok(dst)
     }
@@ -650,6 +661,7 @@ impl<'gctx> RegistrySource<'gctx> {
     async fn get_pkg(&self, package: PackageId, path: &File) -> CargoResult<Package> {
         let path = self
             .unpack_package(package, path)
+            .await
             .with_context(|| format!("failed to unpack package `{}`", package))?;
         let src = PathSource::new(&path, self.source_id, self.gctx);
         src.load()?;
@@ -973,13 +985,12 @@ fn set_mask<R: Read>(tar: &mut Archive<R>) {
 
 /// Unpack a tarball with zip bomb and overwrite protections.
 fn unpack(
-    gctx: &GlobalContext,
+    size_limit: u64,
     tarball: &File,
     unpack_dir: &Path,
     include: &dyn Fn(&Path) -> bool,
 ) -> CargoResult<u64> {
     let mut tar = {
-        let size_limit = max_unpack_size(gctx, tarball.metadata()?.len());
         let gz = GzDecoder::new(tarball);
         let gz = LimitErrorReader::new(gz, size_limit);
         let mut tar = Archive::new(gz);

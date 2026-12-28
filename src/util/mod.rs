@@ -54,6 +54,7 @@ pub mod interning;
 pub mod into_url;
 mod into_url_with_base;
 mod io;
+pub(crate) mod io_pool;
 pub mod job;
 mod local_poll_adapter;
 pub use local_poll_adapter::LocalPollAdapter;
