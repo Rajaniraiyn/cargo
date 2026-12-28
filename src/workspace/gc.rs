@@ -30,6 +30,8 @@ use crate::util::time_span::maybe_parse_time_span;
 use crate::workspace::global_cache_tracker::{self, GlobalCacheTracker};
 use crate::{CargoResult, GlobalContext};
 
+/// Default max age to auto-clean compiled dependencies shared between workspaces.
+const DEFAULT_MAX_AGE_SHARED_STORAGE: &str = "14 days";
 /// Default max age to auto-clean extracted sources, which can be recovered
 /// without downloading anything.
 const DEFAULT_MAX_AGE_EXTRACTED: &str = "1 month";
@@ -221,6 +223,13 @@ impl GcOpts {
                 DEFAULT_MAX_AGE_EXTRACTED,
                 unstable_allowed
             ),
+        )?;
+        // Unused outputs of dependencies are quick to compile again compared to how much space
+        // they take.
+        self.max_shared_storage_age = newer_time_span_for_config(
+            self.max_shared_storage_age,
+            "gc.auto.max-shared-storage-age",
+            DEFAULT_MAX_AGE_SHARED_STORAGE,
         )?;
         self.max_git_db_age = newer_time_span_for_config(
             self.max_git_db_age,

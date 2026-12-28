@@ -43,6 +43,8 @@ use cargo_util_schemas::core::CrateType;
 use cargo_util_terminal::report::{Group, Level, Origin};
 
 use crate::compiler::UserIntent;
+use crate::compiler::check_after_build;
+use crate::compiler::default_feature;
 use crate::compiler::unit_dependencies::build_unit_dependencies;
 use crate::compiler::unit_graph::{self, UnitDep, UnitGraph};
 use crate::compiler::{BuildConfig, BuildContext, BuildRunner, Compilation};
@@ -457,6 +459,8 @@ pub fn create_bcx<'a, 'gctx>(
         })
         .collect();
 
+    *interner.unused_default.borrow_mut() = default_feature::find_unused(gctx, &resolve, &pkg_set);
+
     let mut root_units = Vec::new();
     let mut unit_graph = HashMap::default();
     let mut scrape_units = Vec::new();
@@ -546,6 +550,16 @@ pub fn create_bcx<'a, 'gctx>(
             &target_data,
             &profiles,
             interner,
+            check_after_build::BuiltPackages::load(
+                gctx,
+                build_config.intent,
+                &build_config.requested_kinds,
+                &profiles,
+                &target_data,
+                &resolve,
+                &resolved_features,
+                &interner.unused_default.borrow(),
+            ),
         )?);
         root_units.extend(targeted_root_units);
         scrape_units.extend(targeted_scrape_units);

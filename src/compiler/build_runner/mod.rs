@@ -766,7 +766,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         // We're only a candidate for requiring an `rmeta` file if we
         // ourselves are building an rlib,
         !parent.requires_upstream_objects()
-            && parent.mode == CompileMode::Build
+            && (parent.mode == CompileMode::Build || parent.mode.is_check())
             // Our dependency must also be built as an rlib, otherwise the
             // object code must be useful in some fashion
             && !dep.requires_upstream_objects()

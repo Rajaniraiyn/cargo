@@ -22,6 +22,7 @@ use tracing::trace;
 use crate::CargoResult;
 use crate::compiler::UserIntent;
 use crate::compiler::artifact::match_artifacts_kind_with_targets;
+use crate::compiler::check_after_build::BuiltPackages;
 use crate::compiler::unit_graph::{UnitDep, UnitGraph};
 use crate::compiler::{CompileKind, CompileMode, RustcTargetData, Unit, UnitInterner};
 use crate::ops::resolve_all_features;
@@ -61,6 +62,8 @@ struct State<'a, 'gctx> {
     interner: &'a UnitInterner,
     // Units for `-Zrustdoc-scrape-examples`.
     scrape_units: &'a [Unit],
+    /// Dependencies that don't have to be checked.
+    built: BuiltPackages,
 
     /// A set of edges in `unit_dependencies` where (a, b) means that the
     /// dependency from a to b was added purely because it was a dev-dependency.
@@ -98,6 +101,7 @@ pub fn build_unit_dependencies<'a, 'gctx>(
     target_data: &'a RustcTargetData<'gctx>,
     profiles: &'a Profiles,
     interner: &'a UnitInterner,
+    built: BuiltPackages,
 ) -> CargoResult<UnitGraph> {
     if roots.is_empty() {
         // If -Zbuild-std, don't attach units if there is nothing to build.
@@ -124,6 +128,7 @@ pub fn build_unit_dependencies<'a, 'gctx>(
         profiles,
         interner,
         scrape_units,
+        built,
         dev_dependency_edges: HashSet::default(),
     };
 
@@ -931,6 +936,7 @@ fn new_unit_dep_with_profile(
         _ => None,
     };
     let features = state.activated_features(pkg.package_id(), features_for);
+    let mode = state.built.mode(pkg.package_id(), mode);
     let unit = state.interner.intern(
         pkg,
         target,

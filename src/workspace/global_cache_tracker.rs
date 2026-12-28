@@ -132,6 +132,7 @@ use serde::de::DeserializeOwned;
 use tracing::{debug, trace};
 use walkdir::{DirEntry, WalkDir};
 
+use crate::compiler::action_cache;
 use crate::compiler::layout::SharedStorageLayout;
 use crate::compiler::shared_storage::{BuildManifest, UnitOutputEntry};
 use crate::ops::CleanContext;
@@ -1654,6 +1655,7 @@ impl GlobalCacheTracker {
             .as_millis()
             .saturating_sub(max_age.as_millis());
         let live = Self::mark_shared_storage_objects(&storage, cutoff, delete_paths)?;
+        delete_paths.extend(action_cache::garbage(&storage, |hash| live.contains(hash))?);
 
         let mut buf = String::with_capacity(64);
         walk_partitioned_dir(&storage.objects, |entry| {

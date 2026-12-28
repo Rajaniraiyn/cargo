@@ -28,14 +28,17 @@
 //!
 //! [`ops::cargo_compile::compile`]: crate::ops::compile
 
+pub(crate) mod action_cache;
 pub mod artifact;
 mod build_config;
 pub(crate) mod build_context;
 pub(crate) mod build_runner;
+pub(crate) mod check_after_build;
 mod compilation;
 mod compile_kind;
 mod crate_type;
 mod custom_build;
+pub(crate) mod default_feature;
 pub(crate) mod fingerprint;
 pub mod future_incompat;
 pub(crate) mod job_queue;
@@ -158,6 +161,12 @@ pub trait Executor: Send + Sync + 'static {
     fn force_rebuild(&self, _unit: &Unit) -> bool {
         false
     }
+
+    /// Whether [`Executor::exec`] has no effects other than running rustc, so that it doesn't
+    /// need to be called if the output of rustc is already known.
+    fn is_plain_rustc(&self) -> bool {
+        false
+    }
 }
 
 /// A `DefaultExecutor` calls rustc without doing anything else. It is Cargo's
@@ -180,6 +189,10 @@ impl Executor for DefaultExecutor {
         let (stats, result) =
             cmd.exec_with_streaming(on_stdout_line, on_stderr_line, false, capture_rusage);
         (stats, result.map(drop))
+    }
+
+    fn is_plain_rustc(&self) -> bool {
+        true
     }
 }
 
@@ -273,11 +286,18 @@ fn compile<'gctx>(
                     .join("output-hash");
                 let out_dir = build_runner.files().out_dir(unit);
 
+                let action_cache = build_runner.files().action_cache();
+                let is_usage_recent = action_cache.as_ref().is_some_and(|c| c.is_usage_recent());
                 let add_deduplicate_step = |job: &mut Job| {
                     let cached_hash_file = cached_hash_file.clone();
                     let shared_storage = shared_storage.clone();
                     job.after(Work::new(move |state| {
-                        if let Some(hash) = deduplicate_out_dir(&out_dir, &shared_storage) {
+                        let deduplicate = || deduplicate_out_dir(&out_dir, &shared_storage);
+                        let hash = match action_cache {
+                            Some(cache) => cache.finish(&out_dir, deduplicate),
+                            None => deduplicate(),
+                        };
+                        if let Some(hash) = hash {
                             let mut f = File::create(&cached_hash_file)?;
                             f.write_all(hash.as_bytes())?;
                             state.add_object_storage_output(hash);
@@ -290,7 +310,7 @@ fn compile<'gctx>(
                     _ = std::fs::remove_file(&cached_hash_file);
 
                     add_deduplicate_step(&mut job);
-                } else {
+                } else if !is_usage_recent {
                     match std::fs::read_to_string(&cached_hash_file) {
                         Ok(hash) => {
                             // If a previous build added objects to shared storage and then they were
@@ -453,6 +473,8 @@ fn rustc(
         output_options.show_diagnostics = false;
     }
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    let cached_unit = action_cache::CachedUnit::new(build_runner, unit)
+        .filter(|_| exec.is_plain_rustc() && sbom_files.is_empty() && unremap_files.is_empty());
     return Ok(Work::new(move |state| {
         prepare_out_dir(&root, incremental)?;
 
@@ -480,7 +502,14 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
-        state.running(&rustc);
+        let replay = match cached_unit {
+            Some(cached_unit) => cached_unit.restore(&mut rustc)?,
+            None => None,
+        };
+        if replay.is_none() {
+            state.running(&rustc);
+        }
+        let exec = replay.unwrap_or(exec);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
         if let Some(sbom) = sbom {
             for file in sbom_files {
@@ -715,7 +744,7 @@ fn downgrade_lock_to_shared(lock: LockKey) -> Work {
 }
 
 fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    build_runner.bcx.gctx.cli_unstable().shared_object_storage
+    build_runner.files().shared_storage().is_some()
         // We don't deduplicate local units as they are more likely to change frequently
         // leaving behind objects that will likely never be used again.
         && !unit.is_local()
