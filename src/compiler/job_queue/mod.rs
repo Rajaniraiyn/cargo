@@ -112,6 +112,7 @@
 
 mod job;
 mod job_state;
+mod memory;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -208,6 +209,7 @@ struct DrainState<'gctx> {
     /// retrieved from the `queue`. We eagerly pull jobs off the main queue to
     /// allow us to request jobserver tokens pretty early.
     pending_queue: Vec<(Unit, Job, usize)>,
+    memory: memory::MemoryWatch,
     print: DiagnosticPrinter<'gctx>,
 
     /// How many jobs we've finished
@@ -525,6 +527,7 @@ impl<'gctx> JobQueue<'gctx> {
                 .collect(),
             tokens: Vec::new(),
             pending_queue: Vec::new(),
+            memory: memory::MemoryWatch::new(build_runner.bcx.gctx),
             print: DiagnosticPrinter::new(
                 build_runner.bcx.gctx,
                 &build_runner.bcx.rustc().workspace_wrapper,
@@ -598,6 +601,9 @@ impl<'gctx> DrainState<'gctx> {
         // remove items from its end to schedule the highest priority items
         // sooner.
         while self.has_extra_tokens() && !self.pending_queue.is_empty() {
+            if !self.has_memory_for_next_job() {
+                break;
+            }
             let (unit, job, _) = self.pending_queue.pop().unwrap();
             *self.counts.get_mut(&unit.pkg.package_id()).unwrap() -= 1;
             // Print out some nice progress information.
@@ -614,6 +620,15 @@ impl<'gctx> DrainState<'gctx> {
         }
 
         Ok(())
+    }
+
+    fn has_memory_for_next_job(&mut self) -> bool {
+        let next = self.pending_queue.last();
+        // Fresh jobs only read a few files.
+        let is_fresh = next.is_none_or(|(_, job, _)| job.freshness().is_fresh());
+        let active = if is_fresh { 0 } else { self.active.len() };
+        self.memory
+            .has_room(active, |id| self.active.contains_key(&id))
     }
 
     fn has_extra_tokens(&self) -> bool {
@@ -794,12 +809,17 @@ impl<'gctx> DrainState<'gctx> {
         if events.is_empty() {
             loop {
                 self.tick_progress();
-                self.tokens.truncate(self.active.len() - 1);
+                // A job that waits for memory still needs its token.
+                if !self.memory.is_waiting {
+                    self.tokens.truncate(self.active.len() - 1);
+                }
                 match self.messages.pop(Duration::from_millis(500)) {
                     Some(message) => {
                         events.push(message);
                         break;
                     }
+                    // See if there is enough memory by now.
+                    None if self.memory.is_waiting => break,
                     None => continue,
                 }
             }
@@ -1031,6 +1051,9 @@ impl<'gctx> DrainState<'gctx> {
         debug!("start {}: {:?}", id, unit);
 
         assert!(self.active.insert(id, unit.clone()).is_none());
+        if !job.freshness().is_fresh() {
+            self.memory.started(id);
+        }
 
         let messages = self.messages.clone();
         let is_fresh = job.freshness().is_fresh();

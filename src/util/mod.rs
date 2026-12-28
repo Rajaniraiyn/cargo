@@ -46,6 +46,8 @@ pub mod errors;
 pub mod flock;
 pub mod fork;
 pub mod frontmatter;
+#[cfg(windows)]
+pub(crate) mod full_speed;
 pub mod graph;
 mod hasher;
 pub mod hex;
